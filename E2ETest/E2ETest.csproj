@@ -1,0 +1,30 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- 直接编译进 SKAgent 的核心源文件（排除 Program.cs 入口），复用其插件与配置。
+         用递归通配：Core/ 或 Plugins/ 下新建子目录时，文件会自动纳入编译；
+         非递归写法会静默漏掉子目录里的源文件，表现为 E2E 里「类型找不到」而主项目构建正常。 -->
+    <Compile Include="..\SKAgent\Core\**\*.cs" LinkBase="SKAgent/Core" />
+    <Compile Include="..\SKAgent\Plugins\**\*.cs" LinkBase="SKAgent/Plugins" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- 复制技能目录，让网关对话测试能读到真实技能 -->
+    <None Include="..\SKAgent\Skills\**\*" LinkBase="Skills" CopyToOutputDirectory="PreserveNewest" />
+    <!-- 复制外部工具目录（tools.json + 各工具子目录），让网关对话测试能用 list_tools/run_tool -->
+    <None Include="..\SKAgent\Tool\**\*" LinkBase="Tool" CopyToOutputDirectory="PreserveNewest" />
+    <!-- 复制知识库目录（每分类一个 .md），让网关对话测试能读到真实知识分类 -->
+    <None Include="..\SKAgent\Knowledge\**\*" LinkBase="Knowledge" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.SemanticKernel" Version="1.80.1" />
+    <PackageReference Include="ModelContextProtocol" Version="2.2.0" />
+  </ItemGroup>
+</Project>

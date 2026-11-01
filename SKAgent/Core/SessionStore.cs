@@ -1,0 +1,1109 @@
+using System.Text;
+using System.Text.Json;
+
+namespace SKAgent.Core;
+
+/// <summary>
+/// 会话持久化存储：把对话历史按行写入 <c>&lt;StateDir&gt;/Sessions/&lt;时间戳&gt;.jsonl</c>，
+/// 支持列出会话、载入续聊、按行回退（/rewind）。对标 Claude Code 的 sessions 目录。
+/// 状态目录默认在用户级位置（见 <see cref="StateRoot"/>），**不在 bin 构建产物里**。
+///
+/// 文件格式：每行一个 JSON 对象，统一带 "ts"（时间戳）与 "role"，后续字段依 role 不同：
+///   - header   : { role, version, ts }                           （文件级元数据，首行、每文件一条）
+///   - system   : { role, ts, content }
+///   - user     : { role, ts, content }
+///   - assistant: { role, ts, content }                          （纯文本回复）
+///   - tool_call: { role, ts, plugin, function, arguments }      （模型请求调用工具）
+///   - tool_result: { role, ts, plugin, function, result, isError }
+///   - meta     : { role, ts, summary }                          （会话元数据/压缩摘要）
+///
+/// 事件脊柱（只负责记录执行轨迹，不参与对话重建；所有读取侧对未知 role 静默忽略）：
+///   - turn/start      : { role, ts, turn, model }
+///   - turn/end        : { role, ts, turn, outcome, replyChars, steps }
+///   - step/start      : { role, ts, turn, step }
+///   - step/end        : { role, ts, turn, step, toolCalls }
+///   - request/header  : { role, ts, turn, step, attempt, model, messages, estimatedTokens, maxTokens, streaming }
+///   - assistant/attempt: { role, ts, turn, step, attempt, outcome, latencyMs, contentChars, toolCalls, error? }
+///   - deliverables/presented: { role, ts, turn, files:[{path, description}] }   （present 声明的交付物）
+///   - workspace/changes: { role, ts, turn, files:[{path, action, added, removed, deleted}], added, removed }
+///   - session/title   : { role, ts, title }                    （首条用户消息压成的会话标题）
+///   - job/registered  : { role, ts, jobId, pid, command, logPath, startedAt }   （后台任务已启动）
+///   - job/settled     : { role, ts, jobId, pid, outcome, exitCode, durationMs } （后台任务已结算，终态）
+///   - goal/change     : { role, ts, operation, goal?, clearedId?, clearedRevision?, reason? } （跨轮目标变更，唯一真源）
+///   - goal/round      : { role, ts, goalId, round, maxRounds, content }         （自动续行注入的提示词）
+///   - workflow/run-start : { role, ts, turn, runId, name, nodeCount, maxParallel }
+///   - workflow/node-start: { role, ts, turn, runId, seq, nodeId, phase }
+///   - workflow/node-end  : { role, ts, turn, runId, seq, nodeId, phase, outcome, steps, durationMs, error }
+///   - workflow/run-end   : { role, ts, turn, runId, name, outcome, durationMs, error }
+///   - notification    : { role, ts, content }                   （系统注入的完成通知，非用户消息）
+///
+/// 兼容策略：<see cref="CurrentVersion"/> 为当前文件版本；旧会话没有 header 时按 v0 读取，
+/// **不回写、不迁移**——只在新文件第一次写入前补 header，旧文件保持原样继续可续聊。
+/// </summary>
+public sealed class SessionStore
+{
+    private const string FileExt = ".jsonl";
+
+    /// <summary>当前会话文件格式版本（header.version）。v0 = 无 header 的旧文件。</summary>
+    public const int CurrentVersion = 1;
+
+    /// <summary>
+    /// 文件级元数据 role：header 与事件脊柱。它们不是对话内容，
+    /// 不参与历史重建、不计入 <see cref="TrimTrailing"/> 的回退条数。
+    /// </summary>
+    private static readonly HashSet<string> MetadataRoles = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "header", "turn/start", "turn/end", "step/start", "step/end", "request/header", "assistant/attempt",
+        "deliverables/presented", "workspace/changes", "session/title",
+        "job/registered", "job/settled", "goal/change", "goal/round",
+        "workflow/run-start", "workflow/node-start", "workflow/node-end", "workflow/run-end",
+    };
+
+    /// <summary>判断一行记录的 role 是否属于文件级元数据（header/事件脊柱）。解析失败按非元数据处理。</summary>
+    internal static bool IsMetadataRole(string? role) => !string.IsNullOrEmpty(role) && MetadataRoles.Contains(role);
+
+    /// <summary>从原始行里取 role（坏行返回空串，调用方按普通记录处理）。</summary>
+    private static string ReadRole(string line)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(line);
+            var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object) return "";
+            return root.TryGetProperty("role", out var r) && r.ValueKind == JsonValueKind.String
+                ? r.GetString() ?? ""
+                : "";
+        }
+        catch
+        {
+            return "";
+        }
+    }
+
+    /// <summary>
+    /// 从原始行里取最大的 turn 编号（续聊时恢复编号，避免新一轮又和旧记录撞号）。
+    /// 纯函数，坏行/非 turn/start 行一律跳过。
+    /// </summary>
+    public static int MaxTurnNumber(IReadOnlyList<string>? lines)
+    {
+        var max = 0;
+        if (lines is null) return 0;
+        foreach (var line in lines)
+        {
+            if (string.IsNullOrWhiteSpace(line)) continue;
+            try
+            {
+                using var doc = JsonDocument.Parse(line);
+                var root = doc.RootElement;
+                if (root.ValueKind != JsonValueKind.Object) continue;
+                if (!root.TryGetProperty("role", out var roleEl) || roleEl.ValueKind != JsonValueKind.String
+                    || !string.Equals(roleEl.GetString(), "turn/start", StringComparison.OrdinalIgnoreCase))
+                    continue;
+                if (root.TryGetProperty("turn", out var turnEl) && turnEl.TryGetInt32(out var turn) && turn > max)
+                    max = turn;
+            }
+            catch
+            {
+                // 坏行跳过
+            }
+        }
+        return max;
+    }
+
+    /// <summary>会话概要（列表展示用）。</summary>
+    public sealed record SessionInfo(
+        string Id,            // 文件名（不含扩展名）
+        string FilePath,      // 完整路径
+        DateTime CreatedAt,   // 首个消息时间
+        int MessageCount,     // 消息条数（不含 meta）
+        string Summary,       // 会话标题（旧会话回退首条用户消息/摘要）
+        string SourceDir = ""); // 所属目录（当前目录为 ""，跨构建目录时是完整路径）
+
+    /// <summary>单条记录的统一字段名。</summary>
+    private static readonly JsonSerializerOptions JsonOpts = new() { WriteIndented = false };
+
+    private readonly string _sessionsDir;
+    private string _activeFile;
+    private readonly object _lock = new();
+
+    /// <summary>
+    /// 旧版本存放会话的目录（<c>bin/&lt;配置&gt;/*/Sessions</c>）。会话迁到用户级状态目录后，
+    /// 这里只用于「跨构建查找」兜底——用户仍可能用旧构建跑过、或迁移被跳过。
+    /// </summary>
+    private readonly IReadOnlyList<string> _legacyDirs;
+
+    /// <summary>当前会话 ID（文件名，不含扩展名）。</summary>
+    public string SessionId { get; private set; }
+
+    /// <summary>会话标题最大字符数（超出截断并加 …）。</summary>
+    public const int TitleMaxChars = 30;
+
+    /// <summary>
+    /// 当前会话标题：首条用户消息压成 ≤30 字。旧会话载入时从首条用户消息推导；
+    /// 还没有任何用户消息时为 null（状态栏回退显示会话 ID）。
+    /// </summary>
+    public string? Title { get; private set; }
+
+    /// <summary>会话存储目录。</summary>
+    public string SessionsDir => _sessionsDir;
+
+    /// <summary>
+    /// 派生会话的源 ID（仅 <c>--fork-session</c> 且指定了 <c>--resume</c>/<c>--continue</c> 时有值）。
+    /// </summary>
+    public string? ForkedFrom { get; private set; }
+
+    /// <summary>派生时是否成功复制了源会话记录（false 表示源不存在，实际已是全新会话）。</summary>
+    public bool ForkCopied { get; private set; }
+
+    /// <summary>
+    /// 是否落盘（<c>--no-session-persistence</c> 时为 false）：所有写入都是空操作，
+    /// 不会创建/修改任何会话文件；<see cref="SessionId"/> 仍然给出（供日志/JSON 结果展示）。
+    /// </summary>
+    public bool PersistEnabled { get; }
+
+    /// <summary>
+    /// 新建或载入会话。
+    /// </summary>
+    /// <param name="sessionsRoot">会话目录（脚本目录/Sessions）。</param>
+    /// <param name="resumeId">要续聊的会话 ID；为 null/空则新建。</param>
+    /// <param name="fork">
+    /// <c>--fork-session</c>：把 <paramref name="resumeId"/> 的记录**复制**到一个新会话再从那里继续，
+    /// 原会话文件保持不变（它可能还在别处被用，写回去会污染历史）。
+    /// </param>
+    /// <param name="persist">
+    /// <c>--no-session-persistence</c>：为 false 时不落盘（写入空操作、载入为空，连目录都不建）。
+    /// 与 <paramref name="resumeId"/>/<paramref name="fork"/> 互斥，由 <see cref="CliOptions"/> 在解析期保证。
+    /// </param>
+    /// <param name="legacyDirs">
+    /// 旧版本存放会话的目录（供跨构建查找兜底）；null = 从当前运行目录推导 <c>bin/**/Sessions</c>。
+    /// </param>
+    public SessionStore(string sessionsRoot, string? resumeId = null, bool fork = false, bool persist = true,
+        IReadOnlyList<string>? legacyDirs = null)
+    {
+        _sessionsDir = sessionsRoot ?? throw new ArgumentNullException(nameof(sessionsRoot));
+        PersistEnabled = persist;
+        // --no-session-persistence 连目录都不建：不落盘就该真正零痕迹（此前会留下空 Sessions/）
+        if (persist) Directory.CreateDirectory(_sessionsDir);
+
+        // 旧版本把会话存在运行目录（bin/<配置>/net10.0/Sessions）里，这里保留跨构建查找兜底；
+        // 新版本的状态目录通常在用户级，不会出现在这些旧路径中（迁移后来源应为空）。
+        _legacyDirs = legacyDirs ?? StateRoot.LegacySessionDirs(AppContext.BaseDirectory);
+
+        if (!persist)
+        {
+            // 不落盘：给一个一眼能认出的临时 ID（结果 JSON 里可追溯），但不复制、不建文件；
+            // 后续 Append* 全部空操作。带随机后缀，避免并发 CI 运行拿到同一个 ID。
+            SessionId = $"ephemeral-{DateTime.Now:yyyyMMdd-HHmmss}-{Guid.NewGuid().ToString("N")[..4]}";
+            _activeFile = Path.Combine(_sessionsDir, SessionId + FileExt);
+        }
+        else if (string.IsNullOrWhiteSpace(resumeId))
+        {
+            SessionId = UniqueSessionId();
+            _activeFile = Path.Combine(_sessionsDir, SessionId + FileExt);
+        }
+        else if (fork)
+        {
+            var sourceId = SanitizeId(resumeId);
+            var sourceFile = Path.Combine(_sessionsDir, sourceId + FileExt);
+            // 跨构建（Debug/Release）定位出的会话同样可以派生：复制进当前目录，之后就是普通会话
+            if (!File.Exists(sourceFile))
+                sourceFile = FindSessionAcrossBuilds(sourceId) ?? sourceFile;
+
+            SessionId = UniqueSessionId();
+            _activeFile = Path.Combine(_sessionsDir, SessionId + FileExt);
+            ForkedFrom = sourceId;
+            if (File.Exists(sourceFile))
+            {
+                try
+                {
+                    File.Copy(sourceFile, _activeFile, overwrite: false);
+                    ForkCopied = true;
+                }
+                catch
+                {
+                    // 复制失败退化为空会话：宁可丢历史，也不能把新内容写回源会话
+                    ForkCopied = false;
+                }
+            }
+        }
+        else
+        {
+            SessionId = SanitizeId(resumeId);
+            var file = Path.Combine(_sessionsDir, SessionId + FileExt);
+            // 当前构建目录找不到时，跨构建目录（Debug/Release）查找——用户常记混用了哪个构建
+            _activeFile = File.Exists(file) ? file : (FindSessionAcrossBuildsIfMissing(SessionId) ?? file);
+        }
+
+        // 续聊/派生时先把已有标题读回来：否则续聊后首条新消息会被误当成「首条用户消息」，
+        // 把会话标题写成第二句而不是会话真正的第一句。
+        if (PersistEnabled && File.Exists(_activeFile)) CaptureTitleFromFile();
+
+        DebugLog.Write(DebugLog.Category.Session,
+            $"会话初始化 id={SessionId} persist={PersistEnabled} fork={ForkedFrom ?? "-"} file={_activeFile}");
+    }
+
+    /// <summary>生成新的会话 ID（同一秒内重复时追加序号，绝不复用已有文件）。</summary>
+    private string UniqueSessionId()
+    {
+        var id = DateTime.Now.ToString("yyyyMMdd-HHmmss");
+        var candidate = id;
+        for (var i = 2; File.Exists(Path.Combine(_sessionsDir, candidate + FileExt)); i++)
+            candidate = $"{id}-{i}";
+        return candidate;
+    }
+
+    /// <summary>仅在 _activeFile 不存在时做跨构建查找，返回命中的完整路径；找不到返回 null。</summary>
+    private string? FindSessionAcrossBuildsIfMissing(string id)
+    {
+        if (File.Exists(_activeFile)) return null;
+        var found = FindSessionAcrossBuilds(id);
+        return found;
+    }
+
+    private static string SanitizeId(string id) =>
+        Path.GetFileNameWithoutExtension(id.Trim());
+
+    /// <summary>
+    /// 切换到另一个会话作为当前活动会话（供 /resume 用）。
+    /// 优先在当前 Sessions 目录查找；找不到时跨构建目录搜索（Debug/Release）——
+    /// 因为运行目录（bin/<Cfg>/net10.0/）各自独立存 Sessions，用户往往会记错用了哪个构建。
+    /// 跨目录找到时会把 SessionId/File 切换过去（副本不在当前目录，不会误写回）。
+    /// </summary>
+    public void Resume(string resumeId, Action<string>? notify = null)
+    {
+        if (!PersistEnabled) return;   // 不落盘时没有会话可切
+        var id = SanitizeId(resumeId);
+        if (string.IsNullOrWhiteSpace(id)) return;
+
+        var file = Path.Combine(_sessionsDir, id + FileExt);
+        if (File.Exists(file))
+        {
+            SessionId = id;
+            _activeFile = file;
+            ResetTitleForActiveFile();
+            DebugLog.Write(DebugLog.Category.Session, $"切换会话 id={id} file={file}");
+            return;
+        }
+
+        var found = FindSessionAcrossBuilds(id);
+        if (found is not null)
+        {
+            notify?.Invoke($"    ↳ 已从其它构建目录找到会话: {found}");
+            _activeFile = found;
+            SessionId = id;
+            ResetTitleForActiveFile();
+            DebugLog.Write(DebugLog.Category.Session, $"切换会话 id={id} 跨构建 file={found}");
+        }
+    }
+
+    /// <summary>当前会话是否已锁定到指定 ID（.jsonl 既可能在当前目录，也可能是跨构建定位出的路径）。</summary>
+    public bool IsActiveFile(string id)
+    {
+        var sanitized = SanitizeId(id);
+        return string.Equals(SessionId, sanitized, StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
+    /// 在旧版本的 session 目录里搜索同名会话（跨 Debug/Release 等构建目录）。
+    /// 旧布局是 <c>bin/&lt;Config&gt;/net10.0/Sessions</c>；新版本已把这些会话迁移到用户级状态目录，
+    /// 这里只作兜底（迁移被跳过、或用户还在用旧构建写的会话）。返回完整路径；找不到返回 null。
+    /// </summary>
+    private string? FindSessionAcrossBuilds(string id)
+    {
+        var name = id + FileExt;
+        foreach (var dir in EnumerateLegacyDirs())
+        {
+            try
+            {
+                var cand = Path.Combine(dir, name);
+                if (File.Exists(cand) && !string.Equals(cand, _activeFile, StringComparison.OrdinalIgnoreCase))
+                    return cand;
+            }
+            catch
+            {
+                // 单个目录不可读不影响其它候选
+            }
+        }
+        return null;
+    }
+
+    /// <summary>旧版本会话目录（排除当前会话目录本身，避免把自己当「跨构建」重复列一遍）。</summary>
+    private IEnumerable<string> EnumerateLegacyDirs()
+    {
+        foreach (var dir in _legacyDirs)
+        {
+            if (string.Equals(dir, _sessionsDir, StringComparison.OrdinalIgnoreCase)) continue;
+            yield return dir;
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // 会话列表
+    // ------------------------------------------------------------------
+
+    /// <summary>列出所有会话，按创建时间倒序。当前目录内的会话排在前面；跨构建目录的会话也会带出。</summary>
+    public IReadOnlyList<SessionInfo> ListSessions(bool includeCrossBuild = true)
+    {
+        var list = new List<SessionInfo>();
+        if (Directory.Exists(_sessionsDir))
+        {
+            foreach (var file in Directory.EnumerateFiles(_sessionsDir, "*" + FileExt))
+            {
+                var info = ReadSessionSummary(file);
+                if (info is not null) list.Add(info);
+            }
+        }
+
+        if (includeCrossBuild)
+        {
+            foreach (var file in ListCrossBuildSessionFiles())
+            {
+                var info = ReadSessionSummary(file);
+                if (info is null) continue;
+                // 跳过已在当前目录的同名会话（避免重复）
+                if (list.Any(x => string.Equals(x.Id, info.Id, StringComparison.OrdinalIgnoreCase)))
+                    continue;
+                list.Add(info with { SourceDir = Path.GetDirectoryName(file) ?? "" });
+            }
+        }
+
+        return list.OrderByDescending(s => s.CreatedAt).ToList();
+    }
+
+    /// <summary>
+    /// 找最近一次有内容的会话 ID（<c>-c/--continue</c> 用）。
+    /// 排序口径与 <see cref="ListSessions"/> 一致（创建时间倒序），并包含跨构建目录。
+    /// 只做读操作，不会新建会话文件。
+    /// </summary>
+    public static string? FindLatestSessionId(string sessionsRoot, bool includeCrossBuild = true)
+    {
+        if (string.IsNullOrWhiteSpace(sessionsRoot) || !Directory.Exists(sessionsRoot))
+            return null;
+        var probe = new SessionStore(sessionsRoot);
+        return probe.ListSessions(includeCrossBuild).FirstOrDefault()?.Id;
+    }
+
+    /// <summary>列出旧版本会话目录里存在的 <会话ID>.jsonl 完整路径（供 /sessions 展示辅助）。</summary>
+    public IReadOnlyList<string> ListCrossBuildSessionFiles()
+    {
+        var files = new List<string>();
+        foreach (var dir in EnumerateLegacyDirs())
+        {
+            try
+            {
+                foreach (var f in new DirectoryInfo(dir).EnumerateFiles("*" + FileExt))
+                    files.Add(f.FullName);
+            }
+            catch
+            {
+                // 单个目录不可读不影响其它候选
+            }
+        }
+        return files.Distinct().ToList();
+    }
+
+    /// <summary>
+    /// 在全部已保存会话里搜索关键词（当前目录优先，其次跨构建目录）。
+    /// 返回命中列表，按会话创建时间倒序、会话内按行号升序。
+    /// </summary>
+    public IReadOnlyList<SessionHit> Search(string keyword, int maxResults = 100)
+    {
+        var hits = new List<SessionHit>();
+        if (string.IsNullOrWhiteSpace(keyword) || maxResults <= 0) return hits;
+
+        foreach (var (id, file) in EnumerateSearchTargets())
+        {
+            if (hits.Count >= maxResults) break;
+            try
+            {
+                var remaining = maxResults - hits.Count;
+                // File.ReadLines 惰性逐行读取：命中够了就停止，不会把整个文件读进内存
+                hits.AddRange(SessionSearch.SearchLines(id, File.ReadLines(file, Encoding.UTF8), keyword, remaining));
+            }
+            catch
+            {
+                // 单个文件损坏/被占用不影响其它会话
+            }
+        }
+        return hits;
+    }
+
+    /// <summary>搜索目标：当前 Sessions 目录 + 跨构建目录（同名去重），新会话在前。</summary>
+    private IEnumerable<(string Id, string File)> EnumerateSearchTargets()
+    {
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var files = new List<string>();
+
+        if (Directory.Exists(_sessionsDir))
+        {
+            files.AddRange(Directory.EnumerateFiles(_sessionsDir, "*" + FileExt)
+                .OrderByDescending(f => f, StringComparer.OrdinalIgnoreCase));
+        }
+        foreach (var file in ListCrossBuildSessionFiles())
+            files.Add(file);
+
+        foreach (var file in files)
+        {
+            var id = Path.GetFileNameWithoutExtension(file);
+            if (!seen.Add(id)) continue;
+            yield return (id, file);
+        }
+    }
+
+    private static SessionInfo? ReadSessionSummary(string file)
+    {
+        try
+        {
+            var id = Path.GetFileNameWithoutExtension(file);
+            DateTime created = default;
+            int count = 0;
+            string summary = "";
+            string title = "";
+            using var reader = new StreamReader(file, Encoding.UTF8);
+            string? line;
+            while ((line = reader.ReadLine()) is not null)
+            {
+                if (string.IsNullOrWhiteSpace(line)) continue;
+                using var doc = JsonDocument.Parse(line);
+                var root = doc.RootElement;
+                var role = root.TryGetProperty("role", out var r) ? r.GetString() : "";
+                var ts = root.TryGetProperty("ts", out var t) && t.TryGetDateTime(out var dt) ? dt : default;
+                if (created == default && ts != default) created = ts;
+
+                switch (role)
+                {
+                    case "session/title":
+                    {
+                        var value = root.TryGetProperty("title", out var tv) ? tv.GetString() : "";
+                        if (!string.IsNullOrWhiteSpace(value)) title = value;
+                        break;
+                    }
+                    case "user":
+                    {
+                        count++;
+                        var c = root.TryGetProperty("content", out var cc) ? cc.GetString() : "";
+                        if (summary.Length == 0 && !string.IsNullOrWhiteSpace(c))
+                            summary = c.Length > 60 ? c[..60] + "…" : c;
+                        break;
+                    }
+                    case "assistant" or "tool_call" or "tool_result":
+                        count++;
+                        break;
+                    case "meta":
+                        if (summary.Length == 0)
+                        {
+                            var s = root.TryGetProperty("summary", out var sv) ? sv.GetString() : "";
+                            if (!string.IsNullOrWhiteSpace(s))
+                                summary = s.Length > 60 ? s[..60] + "…" : s;
+                        }
+                        break;
+                }
+            }
+            // 标题是会话身份的显示名，优先于首条消息截断摘要（旧会话没有标题事件才回退）
+            if (title.Length > 0)
+                summary = title.Length > 60 ? title[..60] + "…" : title;
+            return new SessionInfo(id, file, created, count, summary);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // 写入
+    // ------------------------------------------------------------------
+
+    /// <summary>向当前会话追加一行（线程安全）。新文件首次写入前自动补 <c>header</c> 行。</summary>
+    public void AppendLine(object record)
+    {
+        if (!PersistEnabled) return;   // --no-session-persistence：写得再多也不落盘
+        var json = JsonSerializer.Serialize(record, JsonOpts);
+        lock (_lock)
+        {
+            EnsureHeaderLocked();
+            File.AppendAllText(_activeFile, json + Environment.NewLine, Encoding.UTF8);
+        }
+    }
+
+    /// <summary>
+    /// 惰性写文件头：仅当目标文件不存在或为空时写一条 <c>{"role":"header","version":1}</c>。
+    /// 旧会话（v0，已有内容但没有 header）**不补写、不重写**，保持原样继续可读。
+    /// </summary>
+    private void EnsureHeaderLocked()
+    {
+        try
+        {
+            if (File.Exists(_activeFile) && new FileInfo(_activeFile).Length > 0) return;
+            var json = JsonSerializer.Serialize(
+                new { role = "header", version = CurrentVersion, ts = DateTime.Now }, JsonOpts);
+            File.AppendAllText(_activeFile, json + Environment.NewLine, Encoding.UTF8);
+        }
+        catch
+        {
+            // 头部写失败不影响后续记录追加（退化为 v0 文件）
+        }
+    }
+
+    /// <summary>
+    /// 追加用户消息。新会话的第一条用户消息会顺带写一条 <c>session/title</c> 事件
+    /// （首条消息压成 ≤30 字），供 <c>/sessions</c>、<c>/resume</c> 选择器与状态栏 <c>{session}</c> 统一展示。
+    /// </summary>
+    public void AppendUser(string content)
+    {
+        AppendLine(new { role = "user", ts = DateTime.Now, content });
+        AppendTitleIfFirst(content);
+    }
+
+    private void AppendTitleIfFirst(string content)
+    {
+        if (!PersistEnabled || Title is not null) return;
+        var title = MakeTitle(content);
+        if (title.Length == 0) return;
+        Title = title;
+        AppendLine(new { role = "session/title", ts = DateTime.Now, title });
+    }
+
+    /// <summary>切换会话后重置标题状态并立即从目标文件恢复。</summary>
+    private void ResetTitleForActiveFile()
+    {
+        Title = null;
+        CaptureTitleFromFile();
+    }
+
+    /// <summary>
+    /// 从已有会话文件恢复标题（只读到首条 user 或 session/title 即停，不整篇读取）。
+    /// 解析失败/读不到文件时静默放弃——标题只是展示信息，不能影响会话加载。
+    /// </summary>
+    private void CaptureTitleFromFile()
+    {
+        try
+        {
+            if (!File.Exists(_activeFile)) return;
+            foreach (var line in File.ReadLines(_activeFile, Encoding.UTF8))
+            {
+                if (string.IsNullOrWhiteSpace(line)) continue;
+                try
+                {
+                    using var doc = JsonDocument.Parse(line);
+                    var root = doc.RootElement;
+                    if (root.ValueKind != JsonValueKind.Object) continue;
+                    var role = root.TryGetProperty("role", out var r) && r.ValueKind == JsonValueKind.String
+                        ? r.GetString()
+                        : null;
+                    if (string.Equals(role, "session/title", StringComparison.OrdinalIgnoreCase))
+                    {
+                        var t = root.TryGetProperty("title", out var tv) && tv.ValueKind == JsonValueKind.String
+                            ? tv.GetString()
+                            : null;
+                        if (!string.IsNullOrWhiteSpace(t)) Title = t.Length > TitleMaxChars ? MakeTitle(t) : t;
+                        return;
+                    }
+                    if (string.Equals(role, "user", StringComparison.OrdinalIgnoreCase))
+                    {
+                        var c = root.TryGetProperty("content", out var cv) && cv.ValueKind == JsonValueKind.String
+                            ? cv.GetString()
+                            : null;
+                        var derived = MakeTitle(c);
+                        if (derived.Length > 0) Title = derived;
+                        return;
+                    }
+                }
+                catch
+                {
+                    // 坏行跳过，继续找
+                }
+            }
+        }
+        catch
+        {
+            // 读不到就当没有标题
+        }
+    }
+
+    /// <summary>
+    /// 把首条用户消息压成一行标题：空白（含换行/制表）折叠为单个空格，超 <see cref="TitleMaxChars"/> 字截断加 …。
+    /// 纯函数，供 E2E 直接验证。
+    /// </summary>
+    internal static string MakeTitle(string? content)
+    {
+        if (string.IsNullOrWhiteSpace(content)) return "";
+        var sb = new StringBuilder(Math.Min(content.Length, TitleMaxChars + 8));
+        var pendingSpace = false;
+        foreach (var ch in content)
+        {
+            if (char.IsWhiteSpace(ch))
+            {
+                pendingSpace = sb.Length > 0;
+                continue;
+            }
+            if (pendingSpace)
+            {
+                sb.Append(' ');
+                pendingSpace = false;
+            }
+            sb.Append(ch);
+        }
+        var text = sb.ToString();
+        return text.Length > TitleMaxChars ? text[..(TitleMaxChars - 1)] + "…" : text;
+    }
+
+    /// <summary>
+    /// 从已在内存里的会话行恢复标题：优先最后一条 <c>session/title</c> 事件，
+    /// 旧会话没有该事件时用首条用户消息推导。已有标题时不覆盖（续聊/回退不改会话身份）。
+    /// </summary>
+    internal void CaptureTitle(IReadOnlyList<string>? lines)
+    {
+        if (Title is not null || lines is null) return;
+        string? eventTitle = null;
+        string? firstUser = null;
+        foreach (var line in lines)
+        {
+            if (string.IsNullOrWhiteSpace(line)) continue;
+            try
+            {
+                using var doc = JsonDocument.Parse(line);
+                var root = doc.RootElement;
+                if (root.ValueKind != JsonValueKind.Object) continue;
+                var role = root.TryGetProperty("role", out var r) && r.ValueKind == JsonValueKind.String
+                    ? r.GetString()
+                    : null;
+                if (string.Equals(role, "session/title", StringComparison.OrdinalIgnoreCase))
+                {
+                    var t = root.TryGetProperty("title", out var tv) && tv.ValueKind == JsonValueKind.String
+                        ? tv.GetString()
+                        : null;
+                    if (!string.IsNullOrWhiteSpace(t)) eventTitle = t;
+                }
+                else if (firstUser is null && string.Equals(role, "user", StringComparison.OrdinalIgnoreCase))
+                {
+                    firstUser = root.TryGetProperty("content", out var c) && c.ValueKind == JsonValueKind.String
+                        ? c.GetString()
+                        : null;
+                }
+            }
+            catch
+            {
+                // 坏行跳过
+            }
+        }
+        var derived = string.IsNullOrWhiteSpace(eventTitle) ? MakeTitle(firstUser) : eventTitle;
+        Title = derived.Length == 0 ? null : derived;
+    }
+
+    public void AppendSystem(string content) => AppendLine(new { role = "system", ts = DateTime.Now, content });
+    /// <summary>
+    /// 追加一条助手消息。<paramref name="partial"/> 表示这条不是本轮最终结论，而是工具调用前的
+    /// **过程说明**（"我先看一下目录"）——它同样要落盘（<c>/resume</c>/<c>/export</c>/<c>/search</c>
+    /// 才看得到模型的判断），但 <c>partial: true</c> 让它不被 <c>/stats</c>、<c>/usage</c> 当成一轮对话。
+    /// 非 partial 的行保持原有形状不变（旧会话文件与新文件格式一致）。
+    /// </summary>
+    public void AppendAssistant(string content, bool partial = false)
+        => AppendLine(partial
+            ? new { role = "assistant", ts = DateTime.Now, content, partial = true }
+            : new { role = "assistant", ts = DateTime.Now, content });
+
+    /// <summary>
+    /// 追加一条模型用量记录（每个模型一轮一条）。供 <c>/usage</c> 跨会话统计——
+    /// 用量只是旁路数据，不参与对话重建（<see cref="AgentService"/> 的 switch 默认分支会忽略它）。
+    /// </summary>
+    public void AppendUsage(string model, TokenUsage usage)
+    {
+        if (usage.Requests == 0) return;
+        AppendLine(new
+        {
+            role = "usage",
+            ts = DateTime.Now,
+            model,
+            prompt = usage.PromptTokens,
+            completion = usage.CompletionTokens,
+            cached = usage.CachedTokens,
+            reasoning = usage.ReasoningTokens,
+            requests = usage.Requests,
+        });
+    }
+
+    public void AppendToolCall(string plugin, string function, object? arguments) =>
+        AppendLine(new { role = "tool_call", ts = DateTime.Now, plugin, function, arguments });
+
+    public void AppendToolResult(string plugin, string function, string? result, bool isError = false) =>
+        AppendLine(new { role = "tool_result", ts = DateTime.Now, plugin, function, result, isError });
+
+    /// <summary>
+    /// 记录任务清单快照。续聊时据此恢复编排：清单本来只在插件内存里，
+    /// 长任务（前两步就可能几百行）重开后续不上，模型只剩「调用过哪些工具」。
+    /// 空数组表示「已清空」，恢复时同样生效（不能让它退回上一版清单）。
+    /// </summary>
+    public void AppendTodo(IReadOnlyList<Plugins.TodoPlugin.TodoItem> items) =>
+        AppendLine(new
+        {
+            role = "todo",
+            ts = DateTime.Now,
+            items = items.Select(i => new { content = i.Content, status = i.Status }).ToArray(),
+        });
+
+    public void AppendMeta(string summary)
+    {
+        DebugLog.Write(DebugLog.Category.Session, $"摘要落盘 {summary?.Length ?? 0} 字符");
+        AppendLine(new { role = "meta", ts = DateTime.Now, summary });
+    }
+
+    /// <summary>
+    /// 记录系统注入的后台任务完成通知。用独立 role（不是 user）：重建历史时映射为带注入标记的
+    /// User 消息，压缩摘要不会把它当成「用户最新指令」；导出/续聊复盘按「通知」渲染。
+    /// </summary>
+    public void AppendNotification(string content) =>
+        AppendLine(new { role = "notification", ts = DateTime.Now, content });
+
+    // ------------------------------------------------------------------
+    // 事件脊柱（turn / step / request / attempt）
+    // 只记录执行轨迹，供审计与后续调度复用；不参与对话重建。
+    // ------------------------------------------------------------------
+
+    public void AppendTurnStart(int turn, string model) =>
+        AppendLine(new { role = "turn/start", ts = DateTime.Now, turn, model });
+
+    public void AppendTurnEnd(int turn, string outcome, int replyChars, int steps) =>
+        AppendLine(new { role = "turn/end", ts = DateTime.Now, turn, outcome, replyChars, steps });
+
+    public void AppendStepStart(int turn, int step) =>
+        AppendLine(new { role = "step/start", ts = DateTime.Now, turn, step });
+
+    public void AppendStepEnd(int turn, int step, int toolCalls) =>
+        AppendLine(new { role = "step/end", ts = DateTime.Now, turn, step, toolCalls });
+
+    public void AppendRequestHeader(
+        int turn, int step, int attempt, string model, int messages, long estimatedTokens, int maxTokens, bool streaming) =>
+        AppendLine(new
+        {
+            role = "request/header", ts = DateTime.Now, turn, step, attempt, model,
+            messages, estimatedTokens, maxTokens, streaming,
+        });
+
+    public void AppendAttempt(
+        int turn, int step, int attempt, string outcome, long latencyMs, int contentChars, int toolCalls, string? error = null) =>
+        AppendLine(new
+        {
+            role = "assistant/attempt", ts = DateTime.Now, turn, step, attempt, outcome,
+            latencyMs, contentChars, toolCalls, error,
+        });
+
+    /// <summary>记录模型声明的交付物（deliverables/presented）。只存路径与描述，不复制文件内容。</summary>
+    public void AppendPresented(int turn, IReadOnlyList<(string Path, string Description)> files) =>
+        AppendLine(new
+        {
+            role = "deliverables/presented",
+            ts = DateTime.Now,
+            turn,
+            files = files.Select(f => new { path = f.Path, description = f.Description }).ToArray(),
+        });
+
+    /// <summary>
+    /// 记录后台任务启动（job/registered）。registered 必须早于该任务的任何输出与结算记录，
+    /// 这样「只读会话文件」也能重建任务的生命周期，而不是要靠工具调用时间戳猜。
+    /// </summary>
+    public void AppendJobRegistered(string jobId, int pid, string command, string logPath, DateTime startedAt) =>
+        AppendLine(new
+        {
+            role = "job/registered", ts = DateTime.Now, jobId, pid, command, logPath, startedAt,
+        });
+
+    /// <summary>记录后台任务结算（job/settled，终态只写一次；durationMs 便于回看耗时）。</summary>
+    public void AppendJobSettled(string jobId, int pid, string outcome, int? exitCode, long durationMs) =>
+        AppendLine(new
+        {
+            role = "job/settled", ts = DateTime.Now, jobId, pid, outcome, exitCode, durationMs,
+        });
+
+    /// <summary>
+    /// 记录一次跨轮目标变更（goal/change）。这是目标的唯一真源：续聊时严格回放这些事件即可还原状态。
+    /// clear 是墓碑事件（goal 为空，clearedId/clearedRevision 记录被清除的目标）。
+    /// </summary>
+    public void AppendGoalChange(GoalChangeEvent change) =>
+        AppendLine(new
+        {
+            role = "goal/change",
+            ts = DateTime.Now,
+            operation = change.Operation,
+            goal = change.Goal is null
+                ? null
+                : new
+                {
+                    id = change.Goal.Id,
+                    revision = change.Goal.Revision,
+                    objective = change.Goal.Objective,
+                    phase = GoalStore.PhaseName(change.Goal.Phase),
+                    roundsStarted = change.Goal.RoundsStarted,
+                    maxGoalRounds = change.Goal.MaxGoalRounds,
+                    blockedReason = change.Goal.BlockedReason is null
+                        ? null
+                        : new { code = change.Goal.BlockedReason.Code, message = change.Goal.BlockedReason.Message },
+                    createdAt = change.Goal.CreatedAt,
+                    updatedAt = change.Goal.UpdatedAt,
+                },
+            clearedId = change.ClearedId,
+            clearedRevision = change.ClearedRevision,
+            reason = change.Reason,
+        });
+
+    /// <summary>记录一轮自动续行的注入提示词（goal/round）。重建历史时映射为带注入标记的 User 消息。</summary>
+    public void AppendGoalRound(string goalId, int round, int maxRounds, string content) =>
+        AppendLine(new { role = "goal/round", ts = DateTime.Now, goalId, round, maxRounds, content });
+
+    /// <summary>
+    /// 记录工作流事件（workflow/run-start、node-start、node-end、run-end）。
+    /// 按 Kind 写对应 role；未知 Kind 静默忽略。事件顺序即写入顺序，可直接回放执行轨迹。
+    /// </summary>
+    public void AppendWorkflowEvent(int turn, WorkflowEvent evt)
+    {
+        switch (evt.Kind)
+        {
+            case "run-start":
+                AppendLine(new
+                {
+                    role = "workflow/run-start", ts = DateTime.Now, turn,
+                    runId = evt.RunId, name = evt.Name, nodeCount = evt.NodeCount, maxParallel = evt.MaxParallel,
+                });
+                break;
+            case "node-start":
+                AppendLine(new
+                {
+                    role = "workflow/node-start", ts = DateTime.Now, turn,
+                    runId = evt.RunId, seq = evt.Seq, nodeId = evt.NodeId, phase = evt.Phase,
+                });
+                break;
+            case "node-end":
+                AppendLine(new
+                {
+                    role = "workflow/node-end", ts = DateTime.Now, turn,
+                    runId = evt.RunId, seq = evt.Seq, nodeId = evt.NodeId, phase = evt.Phase,
+                    outcome = evt.Outcome, steps = evt.Steps, durationMs = evt.DurationMs, error = evt.Error,
+                });
+                break;
+            case "run-end":
+                AppendLine(new
+                {
+                    role = "workflow/run-end", ts = DateTime.Now, turn,
+                    runId = evt.RunId, name = evt.Name, outcome = evt.Outcome,
+                    durationMs = evt.DurationMs, error = evt.Error,
+                });
+                break;
+        }
+    }
+
+    /// <summary>记录轮末的改动汇总（workspace/changes），供审计与后续调度复用。</summary>
+    public void AppendWorkspaceChanges(
+        int turn, IReadOnlyList<WorkspaceChangeFile> files, int added, int removed) =>
+        AppendLine(new
+        {
+            role = "workspace/changes",
+            ts = DateTime.Now,
+            turn,
+            files = files.Select(f => new
+            {
+                path = f.RelPath,
+                action = f.Action,
+                added = f.Added,
+                removed = f.Removed,
+                deleted = f.Deleted,
+            }).ToArray(),
+            added,
+            removed,
+        });
+
+    // ------------------------------------------------------------------
+    // 载入 / 回退
+    // ------------------------------------------------------------------
+
+    /// <summary>
+    /// 载入会话的全部记录为原始 JSON 行（供重建 ChatHistory）。
+    /// 无参时读<em>当前活动文件</em>（_activeFile，可能是跨构建定位出的路径）；
+    /// 传 resumeId 时先查当前目录，再回退跨构建搜索。
+    /// </summary>
+    public IReadOnlyList<string> LoadRawLines(string? resumeId = null)
+    {
+        if (!PersistEnabled) return [];   // 不落盘：内存历史由调用方自己维护
+        var file = ResolveLoadFile(resumeId);
+        if (file is null || !File.Exists(file))
+            return [];
+        try
+        {
+            var lines = File.ReadAllLines(file, Encoding.UTF8)
+                .Where(l => !string.IsNullOrWhiteSpace(l))
+                // header 是文件级元数据：对所有记录级读取者（历史重建/导出/统计/测试）不可见。
+                // 先用廉价子串预过滤，避免每行都 JsonDocument.Parse。
+                .Where(l => !l.Contains("header", StringComparison.OrdinalIgnoreCase)
+                            || !string.Equals(ReadRole(l), "header", StringComparison.OrdinalIgnoreCase))
+                .ToList();
+            CaptureTitle(lines);
+            return lines;
+        }
+        catch
+        {
+            return [];
+        }
+    }
+
+    /// <summary>
+    /// 读取指定会话的原始 JSON 行，供跨会话引用（@session / read_session）使用。
+    /// 与 <see cref="LoadRawLines"/> 的关键区别：**不调用 <see cref="CaptureTitle"/>**——
+    /// 读别人的会话绝不能把它的标题写成当前会话的标题（当前会话身份不能被引用污染）。
+    /// header 行同样过滤掉（文件级元数据，不参与正文渲染）。
+    /// </summary>
+    public IReadOnlyList<string> ReadSessionLines(string sessionId)
+    {
+        var file = ResolveLoadFile(sessionId);
+        if (file is null || !File.Exists(file))
+            return [];
+        try
+        {
+            return File.ReadAllLines(file, Encoding.UTF8)
+                .Where(l => !string.IsNullOrWhiteSpace(l))
+                .Where(l => !l.Contains("header", StringComparison.OrdinalIgnoreCase)
+                            || !string.Equals(ReadRole(l), "header", StringComparison.OrdinalIgnoreCase))
+                .ToList();
+        }
+        catch
+        {
+            return [];
+        }
+    }
+
+    /// <summary>
+    /// 按 ID 取会话概要（当前目录优先、跨构建目录兜底），找不到返回 null。
+    /// 供跨会话引用与 read_session 使用；只读，不切换当前会话。
+    /// </summary>
+    public SessionInfo? FindSession(string sessionId)
+    {
+        if (string.IsNullOrWhiteSpace(sessionId)) return null;
+        var file = ResolveLoadFile(sessionId);
+        if (file is null || !File.Exists(file)) return null;
+        return ReadSessionSummary(file);
+    }
+
+    private string? ResolveLoadFile(string? resumeId)
+    {
+        // 未指定 resumeId：读当前活动文件（含跨构建定位结果）
+        if (string.IsNullOrWhiteSpace(resumeId))
+            return _activeFile;
+
+        var id = SanitizeId(resumeId);
+        var file = Path.Combine(_sessionsDir, id + FileExt);
+        if (File.Exists(file)) return file;
+
+        // 当前构建没有则跨构建找
+        var found = FindSessionAcrossBuilds(id);
+        return found ?? file;
+    }
+
+    /// <summary>
+    /// 从当前会话文件末尾移除最后 <paramref name="n"/> 条<em>内容</em>记录（用于 /rewind 回退）。
+    /// header 与事件脊柱行不算内容记录：它们会随切点之后的记录一起删除，但不会让
+    /// 「/rewind 1」只删掉一条 turn/end 事件；文件头在任何情况下都保留。
+    /// 返回实际移除的内容记录条数（与旧版语义一致——旧文件没有事件行，返回值不变）。
+    /// </summary>
+    public int TrimTrailing(int n)
+    {
+        if (!PersistEnabled || n <= 0) return 0;
+        lock (_lock)
+        {
+            if (!File.Exists(_activeFile)) return 0;
+            var lines = File.ReadAllLines(_activeFile, Encoding.UTF8)
+                .Where(l => !string.IsNullOrWhiteSpace(l)).ToList();
+            if (lines.Count == 0) return 0;
+
+            // 从尾部向前数「内容记录」；cut 指向最早被删的那条内容记录。
+            var removedContent = 0;
+            var cut = -1;
+            for (var i = lines.Count - 1; i >= 0 && removedContent < n; i--)
+            {
+                if (IsMetadataRole(ReadRole(lines[i]))) continue;
+                removedContent++;
+                cut = i;
+            }
+            if (removedContent == 0 || cut < 0) return 0;
+
+            var kept = lines.Take(cut).ToList();
+            // 去掉切割后悬在末尾的事件行（但永远保留文件头）
+            while (kept.Count > 1 && IsMetadataRole(ReadRole(kept[^1])))
+                kept.RemoveAt(kept.Count - 1);
+
+            DebugLog.Write(DebugLog.Category.Session,
+                $"回退会话 请求={n} 实际内容记录={removedContent} 剩余行={kept.Count}");
+            if (kept.Count == 0)
+                File.WriteAllText(_activeFile, "", Encoding.UTF8);
+            else
+                File.WriteAllLines(_activeFile, kept, Encoding.UTF8);
+            return removedContent;
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // 导出（/export）
+    // ------------------------------------------------------------------
+
+    /// <summary>
+    /// 把当前会话导出为 Markdown。返回输出文件完整路径；失败/无内容时返回 null 并给出原因。
+    /// 输出 UTF-8 无 BOM，直接覆盖同名文件。
+    /// </summary>
+    public string? ExportMarkdown(string outputPath, out string message)
+    {
+        try
+        {
+            var lines = LoadRawLines();
+            if (lines.Count == 0)
+            {
+                message = "当前会话还没有任何记录，无需导出。";
+                return null;
+            }
+
+            var full = Path.GetFullPath(outputPath);
+            var dir = Path.GetDirectoryName(full);
+            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+
+            var markdown = SessionExporter.RenderMarkdown(lines, SessionId, DateTime.Now);
+            File.WriteAllText(full, markdown, new UTF8Encoding(false));
+            // 记录条数只数真实对话记录（header/事件脊柱/session title 是文件元数据，不是记录）
+            var records = lines.Count(l => !IsMetadataRole(ReadRole(l)));
+            message = $"已导出 {records} 条记录到 {full}（{markdown.Length:N0} 字符）";
+            return full;
+        }
+        catch (Exception ex)
+        {
+            message = $"导出失败: {ex.Message}";
+            return null;
+        }
+    }
+
+    /// <summary>原样复制当前会话的 JSONL（备份/外部分析用）。返回输出路径；失败返回 null。</summary>
+    public string? ExportJsonl(string outputPath, out string message)
+    {
+        try
+        {
+            if (!File.Exists(_activeFile))
+            {
+                message = "当前会话还没有任何记录，无需导出。";
+                return null;
+            }
+
+            var full = Path.GetFullPath(outputPath);
+            var dir = Path.GetDirectoryName(full);
+            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+
+            if (string.Equals(full, Path.GetFullPath(_activeFile), StringComparison.OrdinalIgnoreCase))
+            {
+                message = "导出路径与当前会话文件相同，已取消（会破坏原文件）。请换一个路径。";
+                return null;
+            }
+
+            File.Copy(_activeFile, full, overwrite: true);
+            message = $"已复制会话记录到 {full}";
+            return full;
+        }
+        catch (Exception ex)
+        {
+            message = $"导出失败: {ex.Message}";
+            return null;
+        }
+    }
+}

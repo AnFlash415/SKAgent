@@ -1,0 +1,21 @@
+# 构建产物
+bin/
+obj/
+.vs/
+*.user
+*.suo
+
+# 运行时状态与临时产物（由程序自动创建/清空，不进版本库）
+.skagent/
+.agent-tmp/
+**/.agent-tmp/
+
+# 本机设置（分层设置里最低优先级的那层，因人而异）
+.claude/settings.local.json
+CLAUDE.local.md
+
+# 发布归档：每次打包都是几 MB 的二进制快照，源码仓库不该背这个
+*.zip
+
+# 诊断日志
+*.log

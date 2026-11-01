@@ -1,0 +1,4 @@
+<Solution>
+  <Project Path="E2ETest/E2ETest.csproj" />
+  <Project Path="SKAgent/SKAgent.csproj" />
+</Solution>
