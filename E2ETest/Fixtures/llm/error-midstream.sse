@@ -1,0 +1,4 @@
+data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"syn-model","choices":[{"index":0,"delta":{"role":"assistant","content":"前面"},"finish_reason":null}]}
+
+data: {"error":{"message":"This model's maximum context length is 65536 tokens. However, your messages resulted in 70000 tokens.","type":"invalid_request_error","code":"context_length_exceeded"}}
+

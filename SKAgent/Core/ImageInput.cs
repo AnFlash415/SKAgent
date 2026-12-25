@@ -1,6 +1,6 @@
 using System.Text;
 using System.Text.RegularExpressions;
-using Microsoft.SemanticKernel;
+using SKAgent.Llm;
 
 namespace SKAgent.Core;
 
@@ -12,7 +12,7 @@ namespace SKAgent.Core;
 /// <param name="Data">图片原始字节。</param>
 public sealed record ImageAttachment(string FullPath, string FileName, string MimeType, long SizeBytes, byte[] Data)
 {
-    /// <summary>转成 SK 多模态内容项（OpenAI 连接器会序列化为 image_url）。</summary>
+    /// <summary>转成多模态内容项（线上会序列化为 image_url）。</summary>
     public ImageContent ToImageContent() => new(Data, MimeType);
 }
 
@@ -31,7 +31,7 @@ public sealed record ImageExtractResult(string Text, IReadOnlyList<ImageAttachme
 ///     模型据此引用，且该占位会随会话持久化。
 /// 纯逻辑（只读文件，无 Console 依赖），E2ETest 直接验证。
 /// </summary>
-public static class ImageInput
+public static partial class ImageInput
 {
     /// <summary>单条消息最多附加的图片数。</summary>
     public const int DefaultMaxImages = 4;
@@ -50,12 +50,20 @@ public static class ImageInput
     };
 
     /// <summary>
+    /// 路径是不是**能直接看**的位图（扩展名受支持）。给别的工具分流提示用：
+    /// 同一份「这是二进制」的结论，图片该改道 <c>view_image</c>，可执行文件才该用 <c>strings</c>。
+    /// 只按扩展名判断——这里只决定提示措辞，真正发放前 <c>view_image</c> 还会校验文件头。
+    /// </summary>
+    public static bool IsSupportedImage(string path)
+        => MimeByExtension.ContainsKey(Path.GetExtension(path ?? ""));
+
+    /// <summary>
     /// 候选路径切分：带双引号 / 带单引号的整段优先，否则取一段不含空白与常见标点的文本。
     /// 裸路径排除中英文标点，避免把「看看 a.png，谢谢」「是什么颜色？C:\a.png」里的标点吞进路径。
     /// </summary>
-    private static readonly Regex TokenRegex = new(
-        @"""(?<p>[^""\r\n]+)""|'(?<p>[^'\r\n]+)'|(?<p>[^\s""'<>|，。；：、（）【】《》？！“”‘’]+)",
-        RegexOptions.Compiled);
+    [GeneratedRegex(
+        @"""(?<p>[^""\r\n]+)""|'(?<p>[^'\r\n]+)'|(?<p>[^\s""'<>|，。；：、（）【】《》？！“”‘’]+)")]
+    private static partial Regex TokenRegex { get; }
 
     /// <summary>
     /// 从输入文本中识别并加载图片，返回替换占位后的文本与附件清单。

@@ -16,7 +16,7 @@ namespace SKAgent.Core;
 /// ④ <c>/pm lock|sources</c> 看来源账本与索引连通性。
 /// </para>
 /// <para>
-/// **安全边界（刻意设计，别改）**：这些方法都**不是** <c>KernelFunction</c>。
+/// **安全边界（刻意设计，别改）**：这些方法都**不是** <c>ToolFunction</c>。
 /// <c>pm.json</c> 是信任根——往里加一行就等于决定下次安装会拉什么，权限高于
 /// <c>permissions.json</c>；因此模型只能通过 <c>/pm search</c> 之类的只读命令看到目录，
 /// 装什么、从哪装必须由人在终端敲 <c>/pm install</c> 并二次确认。
@@ -59,15 +59,23 @@ public sealed partial class AgentService
     /// </summary>
     public string McpRegistryRoot => Path.Combine(StateDir, "mcp");
 
-    /// <summary>打包一次安装需要的全部落点（外部工具仍进运行目录的 <c>Tool/</c>，不改）。</summary>
-    private InstallPaths PmInstallPaths() => new(
-        WorkingRoot,
-        SkillsRoot,
-        PluginsRoot,
-        PluginsPath,
-        ToolsRoot,
-        McpRegistryRoot,
-        ComponentLockPath);
+    /// <summary>
+    /// 打包一次安装需要的全部落点。技能装进**当前项目可写技能根**（<c>&lt;WorkingRoot&gt;/.skagent/Skills</c>）：
+    /// 与模型 <c>create_skill</c> 落点一致，装完立刻出现在 <c>list_skills</c> 里，也能随项目提交；
+    /// 外部工具仍进运行目录的 <c>Tool/</c>，不改。
+    /// </summary>
+    private InstallPaths PmInstallPaths()
+    {
+        var writable = ProjectWritableSkillRoot(WorkingRoot);
+        return new InstallPaths(
+            WorkingRoot,
+            writable.Length > 0 ? writable : SkillsRoot,
+            PluginsRoot,
+            PluginsPath,
+            ToolsRoot,
+            McpRegistryRoot,
+            ComponentLockPath);
+    }
 
     /// <summary>
     /// 一次性迁移：<c>pm.json</c> / <c>components.lock</c> 原来写在 <c>.claude/</c>，现在写我们自己的
@@ -99,7 +107,7 @@ public sealed partial class AgentService
     {
         if (!PackageManifest.TryParseArgs(args, out var pm, out var argError))
         {
-            Console.WriteLine($"  {argError}");
+            Console.WriteLine(CommandOutput.Failure($"{argError}"));
             return;
         }
 
@@ -138,7 +146,7 @@ public sealed partial class AgentService
                 PrintPmLockConsole();
                 return;
             default:
-                Console.WriteLine($"  未知子命令: {pm.Action}");
+                Console.WriteLine(CommandOutput.Failure($"未知子命令: {pm.Action}"));
                 PrintPmHelp();
                 return;
         }
@@ -146,17 +154,17 @@ public sealed partial class AgentService
 
     private static void PrintPmHelp()
     {
-        Console.WriteLine(
-            "用法: /pm <子命令> [选项]\n" +
-            "  list [--all]              已装组件体检（技能/命令/子代理/输出风格/插件/MCP/外部工具；--all 连正常项一起列）\n" +
-            "  search <关键词> [--json] [--offline]   在包目录里检索\n" +
-            "  info <名字>[@来源] [--offline]         查看单个包的详情与安装状态\n" +
-            "  install <名字>[@来源] [--yes] [--force] [--offline]   安装（先打印计划再确认）\n" +
-            "  use [名字...]             把已装组件的声明写进项目层 .skagent/settings.json\n" +
-            "  sources [--offline]       各索引来源的检索结果与连通性\n" +
-            "  lock                      查看组件来源账本 components.lock\n" +
-            "选项: --offline 不联网 / --yes 免确认 / --force 覆盖已存在 / --json 结构化输出 / --source <来源>\n" +
-            $"清单: {PmJsonPathPlaceholder}");
+        // 用法串一行一条：合并成超长单行会被终端在第 0 列硬折，看起来像另一段话。
+        Console.WriteLine(CommandOutput.Hint("用法: /pm <子命令> [选项]"));
+        Console.WriteLine(CommandOutput.Detail("- list [--all] 已装组件体检（技能/命令/子代理/输出风格/插件/MCP/外部工具；--all 连正常项一起列）"));
+        Console.WriteLine(CommandOutput.Detail("- search <关键词> [--json] [--offline] 在包目录里检索"));
+        Console.WriteLine(CommandOutput.Detail("- info <名字>[@来源] [--offline] 查看单个包的详情与安装状态"));
+        Console.WriteLine(CommandOutput.Detail("- install <名字>[@来源] [--yes] [--force] [--offline] 安装（先打印计划再确认）"));
+        Console.WriteLine(CommandOutput.Detail("- use [名字...] 把已装组件的声明写进项目层 .skagent/settings.json"));
+        Console.WriteLine(CommandOutput.Detail("- sources [--offline] 各索引来源的检索结果与连通性"));
+        Console.WriteLine(CommandOutput.Detail("- lock 查看组件来源账本 components.lock"));
+        Console.WriteLine(CommandOutput.Detail("- 选项：--offline 不联网 / --yes 免确认 / --force 覆盖已存在 / --json 结构化输出 / --source <来源>"));
+        Console.WriteLine(CommandOutput.Detail($"- 清单：{PmJsonPathPlaceholder}"));
     }
 
     /// <summary>帮助文本里显示的清单路径（静态方法拿不到实例，占位由调用方替换）。</summary>
@@ -168,11 +176,11 @@ public sealed partial class AgentService
 
     private void PrintPmInventoryConsole(bool includeOk)
     {
-        Console.WriteLine("  ── 已装组件 ──");
+        Console.WriteLine(CommandOutput.Section("已装组件"));
         var items = ComponentInventory.Build(BuildInventoryContext());
         Console.WriteLine(ComponentInventory.Format(items, includeOk));
-        Console.WriteLine($"  清单: {PmJsonPath}（不存在时只显示本机已装组件）");
-        Console.WriteLine("  提示: /pm search <关键词> 检索可安装的包；/pm install <名字> 安装；/pm lock 看来源账本");
+        Console.WriteLine(CommandOutput.Detail($"- 清单：{PmJsonPath}（不存在时只显示本机已装组件）"));
+        Console.WriteLine(CommandOutput.Hint("提示：/pm search <关键词> 检索可安装的包；/pm install <名字> 安装；/pm lock 看来源账本"));
     }
 
     /// <summary>
@@ -197,7 +205,16 @@ public sealed partial class AgentService
         }
         catch (Exception ex)
         {
-            Console.WriteLine($"  [pm] 外部工具体检失败: {ex.Message}");
+            Console.WriteLine(CommandOutput.Failure($"[pm] 外部工具体检失败: {ex.Message}"));
+        }
+
+        // 技能体检按各 Loader 真实认的根来：项目可写根（.skagent/Skills）优先，其次运行目录资产、
+        // 项目 .claude/skills（只读）、用户级（仅启用 --setting-sources user 时）与插件。
+        IReadOnlyList<string> userSkillRoots = [];
+        if ((SettingSources & SettingsLayers.SettingSources.User) != 0)
+        {
+            var userSkillsRoot = SettingsLayers.ResolveUserSkillsDir();
+            if (!string.IsNullOrWhiteSpace(userSkillsRoot)) userSkillRoots = [userSkillsRoot];
         }
 
         return new InventoryContext(
@@ -209,7 +226,10 @@ public sealed partial class AgentService
             PluginManifests,
             servers,
             toolNames,
-            toolIssues);
+            toolIssues,
+            ProjectWritableSkillRoot(WorkingRoot),
+            ProjectSkillRoots(WorkingRoot),
+            userSkillRoots);
     }
 
     // ------------------------------------------------------------------
@@ -229,35 +249,41 @@ public sealed partial class AgentService
 
         if (json)
         {
-            var payload = hits.Select(p => new
+            var payload = new JsonArray();
+            foreach (var p in hits)
             {
-                name = p.Name,
-                type = PackageManifest.TypeKey(p.Type),
-                version = p.Version,
-                source = p.Source,
-                description = p.Description,
-                tags = p.Tags,
-                url = p.Url,
-                sha256 = p.Sha256,
-            });
-            Console.WriteLine(JsonSerializer.Serialize(payload, JsonOutputOptions));
+                payload.Add((JsonNode)new JsonObject
+                {
+                    ["name"] = p.Name,
+                    ["type"] = PackageManifest.TypeKey(p.Type),
+                    ["version"] = p.Version,
+                    ["source"] = p.Source,
+                    ["description"] = p.Description,
+                    ["tags"] = AppJson.StringArray(p.Tags),
+                    ["url"] = p.Url,
+                    ["sha256"] = p.Sha256,
+                });
+            }
+            Console.WriteLine(payload.ToJsonString(JsonOutputOptions));
             return;
         }
 
         PrintCatalogStatus(catalog);
         if (hits.Count == 0)
         {
-            Console.WriteLine(keyword.Length == 0
-                ? "  包目录是空的。"
-                : $"  没有匹配 “{keyword}” 的包（目录里共 {catalog.Packages.Count} 个）。");
+            Console.WriteLine(CommandOutput.Hint(keyword.Length == 0
+                ? "包目录是空的。"
+                : $"没有匹配 “{keyword}” 的包（目录里共 {catalog.Packages.Count} 个）。"));
             return;
         }
 
         var header = keyword.Length == 0
             ? $"包目录（{hits.Count} 个）："
             : $"匹配 “{keyword}”（{hits.Count} 个）：";
-        Console.WriteLine("  " + PackageManifest.FormatList(hits, header));
-        Console.WriteLine("  安装: /pm install <名字>[@来源]    详情: /pm info <名字>");
+        Console.WriteLine(CommandOutput.Head(header));
+        // FormatList 每行自带两空格，正好落在明细列，不再加前缀
+        Console.WriteLine(PackageManifest.FormatList(hits));
+        Console.WriteLine(CommandOutput.Hint("安装: /pm install <名字>[@来源]    详情: /pm info <名字>"));
     }
 
     private async Task PrintPmInfoAsync(
@@ -265,7 +291,7 @@ public sealed partial class AgentService
     {
         if (pm.Positional.Count == 0)
         {
-            Console.WriteLine("  用法: /pm info <名字>[@来源]");
+            Console.WriteLine(CommandOutput.Hint("用法: /pm info <名字>[@来源]"));
             return;
         }
 
@@ -275,16 +301,19 @@ public sealed partial class AgentService
         var sourceFlag = pm.Flags.TryGetValue("--source", out var sv) ? sv : null;
         if (!PackageInstaller.TryResolve(catalog, pm.Positional[0], sourceFlag, out var pkg, out var error))
         {
-            Console.WriteLine("  " + error.Replace("\n", "\n  "));
+            Console.WriteLine(CommandOutput.Failure(error));
             return;
         }
 
         var lockEntry = ComponentLock.Find(
             ComponentLock.Load(ComponentLockPath), pkg.Name, PackageManifest.TypeKey(pkg.Type));
-        Console.WriteLine("  " + PackageManifest.FormatDetail(pkg, lockEntry is not null, lockEntry?.Path)
-            .Replace("\n", "\n  "));
+        var detail = PackageManifest.FormatDetail(pkg, lockEntry is not null, lockEntry?.Path);
+        var detailLines = detail.ReplaceLineEndings("\n").Split('\n');
+        Console.WriteLine(CommandOutput.Head(detailLines[0]));
+        foreach (var line in detailLines.Skip(1))
+            Console.WriteLine(CommandOutput.Detail(line.TrimStart()));
         if (lockEntry is not null)
-            Console.WriteLine($"  来源账本: {lockEntry.Source} · {lockEntry.InstalledAt} · sha256 {ShortHash(lockEntry.Sha256)}");
+            Console.WriteLine(CommandOutput.Hint($"来源账本: {lockEntry.Source} · {lockEntry.InstalledAt} · sha256 {ShortHash(lockEntry.Sha256)}"));
     }
 
     // ------------------------------------------------------------------
@@ -296,25 +325,27 @@ public sealed partial class AgentService
         var catalog = await LoadPmCatalogAsync(offline, ct).ConfigureAwait(false);
         if (catalog is null) return;
 
-        Console.WriteLine("  ── 索引来源 ──");
+        Console.WriteLine(CommandOutput.Section("索引来源"));
         PrintCatalogStatus(catalog);
         if (catalog.Sources.Count == 0)
-            Console.WriteLine("  没有配置任何远程来源（只使用本地清单）。");
-        Console.WriteLine($"  清单: {PmJsonPath}");
+            Console.WriteLine(CommandOutput.Hint("没有配置任何远程来源（只使用本地清单）。"));
+        Console.WriteLine(CommandOutput.Detail($"- 清单：{PmJsonPath}"));
     }
 
     private void PrintPmLockConsole()
     {
-        Console.WriteLine("  ── 组件来源账本 ──");
+        Console.WriteLine(CommandOutput.Section("组件来源账本"));
         var entries = ComponentLock.Load(ComponentLockPath);
         if (entries.Count == 0)
         {
-            Console.WriteLine($"  {ComponentLockPath} 为空或不存在（还没有用 /pm install 装过东西）。");
+            Console.WriteLine(CommandOutput.Hint($"{ComponentLockPath} 为空或不存在（还没有用 /pm install 装过东西）。"));
             return;
         }
 
-        Console.WriteLine("  " + ComponentLock.FormatList(entries).Replace("\n", "\n  "));
-        Console.WriteLine($"  文件: {ComponentLockPath}");
+        // FormatList 每行自带状态槽（分类 `* `、组件 `  - `、安装时间明细），原样输出即可；
+        // 再 TrimStart + 套 Detail 会把三级层级压平成一级。
+        Console.WriteLine(ComponentLock.FormatList(entries));
+        Console.WriteLine(CommandOutput.Detail($"- 文件：{ComponentLockPath}"));
     }
 
     // ------------------------------------------------------------------
@@ -326,14 +357,14 @@ public sealed partial class AgentService
     {
         if (pm.Positional.Count == 0)
         {
-            Console.WriteLine("  用法: /pm install <名字>[@来源] [--yes] [--force] [--offline]");
+            Console.WriteLine(CommandOutput.Hint("用法: /pm install <名字>[@来源] [--yes] [--force] [--offline]"));
             return;
         }
 
         // 安装会往项目里写文件 / 改 mcp.json（状态目录）/ 登记 plugins.json——只读与计划模式一律拒绝。
         if (!ToolPolicy.IsAllowed("write_file", out var denial))
         {
-            Console.WriteLine($"  ! 已拦截安装：{denial}");
+            Console.WriteLine(CommandOutput.Warning($"已拦截安装：{denial}"));
             return;
         }
 
@@ -343,7 +374,7 @@ public sealed partial class AgentService
         var sourceFlag = pm.Flags.TryGetValue("--source", out var sv) ? sv : null;
         if (!PackageInstaller.TryResolve(catalog, pm.Positional[0], sourceFlag, out var pkg, out var error))
         {
-            Console.WriteLine("  " + error.Replace("\n", "\n  "));
+            Console.WriteLine(CommandOutput.Failure(error));
             return;
         }
 
@@ -351,23 +382,24 @@ public sealed partial class AgentService
         var plan = PackageInstaller.BuildPlan(pkg, paths);
 
         Console.WriteLine();
-        Console.WriteLine("  " + plan.Format().Replace("\n", "\n  "));
+        foreach (var line in plan.Format().ReplaceLineEndings("\n").Split('\n'))
+            Console.WriteLine(CommandOutput.Detail(line.TrimStart()));
         foreach (var warning in plan.Warnings)
-            Console.WriteLine($"  ! {warning}");
+            Console.WriteLine(CommandOutput.Warning(warning));
         Console.WriteLine();
 
         if (!yes)
         {
             if (!Prompt.IsInteractive)
             {
-                Console.WriteLine("  非交互环境请加 --yes 确认安装（安装会写入文件，不能默认执行）。");
+                Console.WriteLine(CommandOutput.Warning("非交互环境请加 --yes 确认安装（安装会写入文件，不能默认执行）。"));
                 return;
             }
             var choice = Prompt.AskChoice(
                 $"  确认安装 {pkg.Name}？", ["安装", "取消"], defaultIndex: 1);
             if (choice.SingleIndex != 0)
             {
-                Console.WriteLine("  已取消。");
+                Console.WriteLine(CommandOutput.Hint("已取消。"));
                 return;
             }
         }
@@ -377,7 +409,7 @@ public sealed partial class AgentService
         {
             try
             {
-                Console.WriteLine($"  正在下载 {pkg.Url} …");
+                Console.WriteLine(CommandOutput.Hint($"正在下载 {pkg.Url} …"));
                 bytes = await PackageRegistry
                     .FetchBytesAsync(pkg.Url, PackageRegistry.DefaultTimeoutSeconds,
                         (int)PackageInstaller.MaxEntryBytes, ct)
@@ -385,12 +417,12 @@ public sealed partial class AgentService
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
-                Console.WriteLine("  下载已中断（Ctrl+C）。");
+                Console.WriteLine(CommandOutput.Warning("下载已中断（Ctrl+C）。"));
                 return;
             }
             catch (Exception ex)
             {
-                Console.WriteLine($"  下载失败: {ex.Message}");
+                Console.WriteLine(CommandOutput.Failure($"下载失败: {ex.Message}"));
                 return;
             }
         }
@@ -398,20 +430,20 @@ public sealed partial class AgentService
         var result = PackageInstaller.Install(
             pkg, bytes, paths, force, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
         foreach (var warning in result.Warnings)
-            Console.WriteLine($"  ! {warning}");
+            Console.WriteLine(CommandOutput.Warning(warning));
 
         if (!result.Ok)
         {
-            Console.WriteLine($"  x {result.Message.Replace("\n", "\n  ")}");
+            Console.WriteLine(CommandOutput.Failure(result.Message));
             return;
         }
 
-        Console.WriteLine($"  + {result.Message}");
+        Console.WriteLine(CommandOutput.Success(result.Message));
         if (result.Lock is not null)
-            Console.WriteLine($"  已记账: {ComponentLockPath}（{result.Lock.Ref} · sha256 {ShortHash(result.Lock.Sha256)}）");
+            Console.WriteLine(CommandOutput.Hint($"已记账: {ComponentLockPath}（{result.Lock.Ref} · sha256 {ShortHash(result.Lock.Sha256)}）"));
 
         await AfterPmInstallAsync(pkg, ct).ConfigureAwait(false);
-        Console.WriteLine("  提示: /pm list 可见体检结果；/pm use 可把声明写进项目层");
+        Console.WriteLine(CommandOutput.Hint("提示: /pm list 可见体检结果；/pm use 可把声明写进项目层"));
     }
 
     /// <summary>装完之后让组件**真正生效**——否则用户看到「安装成功」但 Agent 还是不知道。</summary>
@@ -422,7 +454,7 @@ public sealed partial class AgentService
             if (pkg.IsMcp)
             {
                 await ReloadMcpAsync(ct).ConfigureAwait(false);
-                Console.WriteLine("  已重新连接 MCP 服务器。");
+                Console.WriteLine(CommandOutput.Success("已重新连接 MCP 服务器。"));
             }
             else if (pkg.Type == PackageType.Plugin)
             {
@@ -431,17 +463,17 @@ public sealed partial class AgentService
             else if (pkg.Type == PackageType.Skill)
             {
                 await RefreshSkillsDescriptionAsync().ConfigureAwait(false);
-                Console.WriteLine("  技能清单已刷新。");
+                Console.WriteLine(CommandOutput.Success("技能清单已刷新。"));
             }
             else if (pkg.Type == PackageType.Tool)
             {
                 await RefreshToolsDescriptionAsync().ConfigureAwait(false);
-                Console.WriteLine("  工具清单已刷新；若目录是刚放进来、尚未登记，请再跑 /register-tool。");
+                Console.WriteLine(CommandOutput.Success("工具清单已刷新；若目录是刚放进来、尚未登记，请再跑 /register-tool。"));
             }
         }
         catch (Exception ex)
         {
-            Console.WriteLine($"  ! 组件已安装，但即时加载失败: {ex.Message}（重启会话后会重新加载）");
+            Console.WriteLine(CommandOutput.Warning($"组件已安装，但即时加载失败: {ex.Message}（重启会话后会重新加载）"));
         }
     }
 
@@ -454,8 +486,9 @@ public sealed partial class AgentService
     /// 插件 → <c>PluginDirs</c>，MCP → <c>McpServers</c>。
     /// <para>
     /// 只写声明、不复制文件——包本身留在本机，项目层记录「这个项目需要哪些组件」，
-    /// 提交后同事拉代码再 <c>/pm install</c> 即可复现。技能/外部工具落在运行目录
-    /// （各 Loader 只认那里的根），写进项目层并不会让它们生效，因此明确不写、只提示。
+    /// 提交后同事拉代码再 <c>/pm install</c> 即可复现。技能已装进当前项目可写技能根
+    /// （<c>.skagent/Skills/</c>，随项目走），不需要写进项目层；外部工具落在运行目录
+    /// （各 Loader 只认那里的根），写进项目层也不会生效，因此明确不写、只提示。
     /// </para>
     /// </summary>
     private async Task UsePmComponentsAsync(PackageManifest.PmArgs pm, CancellationToken ct)
@@ -463,7 +496,7 @@ public sealed partial class AgentService
         var lockEntries = ComponentLock.Load(ComponentLockPath);
         if (lockEntries.Count == 0)
         {
-            Console.WriteLine($"  {ComponentLockPath} 为空：先 /pm install <名字> 安装。");
+            Console.WriteLine(CommandOutput.Hint($"{ComponentLockPath} 为空：先 /pm install <名字> 安装。"));
             return;
         }
 
@@ -474,7 +507,7 @@ public sealed partial class AgentService
 
         if (wanted.Count == 0)
         {
-            Console.WriteLine($"  账本里没有: {string.Join("、", pm.Positional)}");
+            Console.WriteLine(CommandOutput.Failure($"账本里没有: {string.Join("、", pm.Positional)}"));
             return;
         }
 
@@ -501,19 +534,21 @@ public sealed partial class AgentService
         var settingsPath = SettingsLayers.ProjectSettingsPath(WorkingRoot);
         if (!TryWriteProjectSettings(settingsPath, pluginDirs, mcpServers, out var writeError))
         {
-            Console.WriteLine($"  x 写入项目层失败: {writeError}");
+            Console.WriteLine(CommandOutput.Failure($"写入项目层失败: {writeError}"));
             return;
         }
 
-        Console.WriteLine($"  已写入项目层: {settingsPath}");
+        Console.WriteLine(CommandOutput.Success($"已写入项目层: {settingsPath}"));
         if (pluginDirs.Count > 0)
-            Console.WriteLine($"    插件目录 +{pluginDirs.Count}：{string.Join("、", pluginDirs.Select(Path.GetFileName))}");
+            Console.WriteLine(CommandOutput.Detail($"- 插件目录 +{pluginDirs.Count}：{string.Join("、", pluginDirs.Select(Path.GetFileName))}"));
         if (mcpServers.Count > 0)
-            Console.WriteLine($"    MCP 服务器 +{mcpServers.Count}：{string.Join("、", mcpServers.Select(s => s.Name))}");
+            Console.WriteLine(CommandOutput.Detail($"- MCP 服务器 +{mcpServers.Count}：{string.Join("、", mcpServers.Select(s => s.Name))}"));
         foreach (var entry in skipped)
-            Console.WriteLine($"    跳过 {entry.Name}（{entry.Type}）：落在运行目录，项目层声明不会让它生效");
+            Console.WriteLine(CommandOutput.Detail(string.Equals(entry.Type, "skill", StringComparison.OrdinalIgnoreCase)
+                ? $"- 跳过 {entry.Name}（{entry.Type}）：已装在项目可写技能根，随项目走，无需写进项目层"
+                : $"- 跳过 {entry.Name}（{entry.Type}）：落在运行目录，项目层声明不会让它生效"));
         if (pluginDirs.Count == 0 && mcpServers.Count == 0)
-            Console.WriteLine("    没有可写进项目层的条目。");
+            Console.WriteLine(CommandOutput.Hint("没有可写进项目层的条目。"));
 
         // 项目层可能在下次启动才生效；本次会话已装的组件上面已经即时加载过。
         await Task.CompletedTask;
@@ -571,14 +606,14 @@ public sealed partial class AgentService
                 foreach (var server in mcpServers)
                 {
                     if (names.Contains(server.Name)) continue;
-                    existing.Add(McpServerToJson(server));
+                    existing.Add((JsonNode)McpServerToJson(server));
                     names.Add(server.Name);
                 }
                 target["McpServers"] = existing;
             }
 
             Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-            File.WriteAllText(path,
+            AtomicFile.WriteAllText(path,
                 root.ToJsonString(new JsonSerializerOptions
                 {
                     WriteIndented = true,
@@ -606,12 +641,7 @@ public sealed partial class AgentService
         return result;
     }
 
-    private static JsonArray ToJsonArray(IEnumerable<string> values)
-    {
-        var array = new JsonArray();
-        foreach (var value in values) array.Add(value);
-        return array;
-    }
+    private static JsonArray ToJsonArray(IEnumerable<string> values) => AppJson.StringArray(values);
 
     private static JsonObject McpServerToJson(McpServerConfig server)
     {
@@ -656,21 +686,21 @@ public sealed partial class AgentService
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
-            Console.WriteLine("  已中断（Ctrl+C）。");
+            Console.WriteLine(CommandOutput.Warning("已中断（Ctrl+C）。"));
             return null;
         }
         catch (Exception ex)
         {
-            Console.WriteLine($"  x 读取包清单失败: {ex.Message}");
+            Console.WriteLine(CommandOutput.Failure($"读取包清单失败: {ex.Message}"));
             return null;
         }
 
         if (!File.Exists(PmJsonPath) && catalog.Packages.Count == 0)
         {
-            Console.WriteLine($"  未找到包清单: {PmJsonPath}");
-            Console.WriteLine("  新建该文件即可检索与安装，例如：");
-            Console.WriteLine("    {\"version\":1,\"sources\":[],\"packages\":[{\"name\":\"...\",\"type\":\"mcp-stdio\",...}]}");
-            Console.WriteLine("  本机已装组件用 /pm list 查看。");
+            Console.WriteLine(CommandOutput.Hint($"未找到包清单: {PmJsonPath}"));
+            Console.WriteLine(CommandOutput.Hint("新建该文件即可检索与安装，例如："));
+            Console.WriteLine(CommandOutput.Detail("  {\"version\":1,\"sources\":[],\"packages\":[{\"name\":\"...\",\"type\":\"mcp-stdio\",...}]}"));
+            Console.WriteLine(CommandOutput.Hint("本机已装组件用 /pm list 查看。"));
             return null;
         }
 
@@ -681,11 +711,13 @@ public sealed partial class AgentService
     {
         if (catalog.Status.Count == 0) return;
         foreach (var status in catalog.Status)
-            Console.WriteLine($"  {(status.Ok ? "·" : "x")} {status.Name}: {status.Detail}");
+            Console.WriteLine(status.Ok
+                ? CommandOutput.Detail($"- {status.Name}：{status.Detail}")
+                : CommandOutput.Failure($"{status.Name}：{status.Detail}"));
         foreach (var error in catalog.Errors.Take(5))
-            Console.WriteLine($"  ! {error}");
+            Console.WriteLine(CommandOutput.Warning(error));
         if (catalog.Errors.Count > 5)
-            Console.WriteLine($"  ! 另有 {catalog.Errors.Count - 5} 条问题未列出");
+            Console.WriteLine(CommandOutput.Warning($"另有 {catalog.Errors.Count - 5} 条问题未列出"));
     }
 
     private static bool MatchesKeyword(PackageEntry p, string keyword)

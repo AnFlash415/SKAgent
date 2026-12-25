@@ -310,39 +310,47 @@ public static class PrComments
         var sb = new StringBuilder();
         if (info is not null)
         {
-            sb.AppendLine($"  [PR #{info.Number}] {info.Title}");
-            sb.AppendLine($"  {info.BranchLabel} · {info.StateLabel} · 评审：{info.ReviewLabel}");
+            sb.AppendLine(CommandOutput.Head($"[PR #{info.Number}] {info.Title}"));
+            sb.AppendLine(CommandOutput.Detail($"- {info.BranchLabel} · {info.StateLabel} · 评审：{info.ReviewLabel}"));
             if (info.Url.Length > 0)
-                sb.AppendLine($"  {info.Url}");
+                sb.AppendLine(CommandOutput.Detail($"- {info.Url}"));
         }
 
         var unresolved = comments.Count(c => c.Kind == PrCommentKind.ReviewThread && !c.Resolved);
         var resolved = comments.Count(c => c.Kind == PrCommentKind.ReviewThread && c.Resolved);
         var discussion = comments.Count(c => c.Kind != PrCommentKind.ReviewThread);
-        sb.AppendLine($"  未解决 {unresolved} · 已解决 {resolved} · 讨论 {discussion}");
+        sb.AppendLine(CommandOutput.Detail($"- 未解决 {unresolved} · 已解决 {resolved} · 讨论 {discussion}"));
 
         var display = Filter(comments, includeResolved);
         if (display.Count == 0)
         {
             sb.Append(unresolved == 0 && resolved == 0 && discussion == 0
-                ? "  没有任何评审意见。"
-                : "  没有未解决的评审意见（--all 可连同已解决的一起看）。");
+                ? CommandOutput.Hint("没有任何评审意见。")
+                : CommandOutput.Success("没有未解决的评审意见（--all 可连同已解决的一起看）。"));
             return sb.ToString().TrimEnd();
         }
 
-        sb.AppendLine("  " + new string('─', 60));
+        // 分隔线改成区块标题：`─` 是 East-Asian Ambiguous（中文终端按双列渲染），
+        // 且固定 60 列在窄窗口会折行、在宽窗口又显得没对齐。
+        sb.AppendLine(CommandOutput.Section($"评审意见 {display.Count} 条"));
         foreach (var comment in display)
         {
-            var mark = comment.Kind != PrCommentKind.ReviewThread ? "·" : comment.Resolved ? "✓ 已解决" : "● 未解决";
+            // 状态槽直接表达审阅状态（ASCII 两列）：未解决 `! `、已解决 `+ `、讨论 `~ `
+            var mark = comment.Kind != PrCommentKind.ReviewThread
+                ? CommandOutput.HintMark
+                : comment.Resolved ? CommandOutput.SuccessMark : CommandOutput.WarningMark;
+            var label = comment.Kind != PrCommentKind.ReviewThread
+                ? ""
+                : comment.Resolved ? "已解决  " : "未解决  ";
             var suffix = new StringBuilder();
             if (comment.Outdated)
                 suffix.Append(" · 已过期");
             if (comment.Replies > 0)
                 suffix.Append($" · 另有 {comment.Replies} 条回复");
-            sb.AppendLine($"  {mark}  {comment.Location} · {comment.Author}{suffix}");
+            sb.AppendLine(CommandOutput.Line(mark, $"{label}{comment.Location} · {comment.Author}{suffix}"));
             var body = TrimBody(comment.Body, MaxBodyPreviewChars, MaxBodyPreviewLines);
             foreach (var line in body.Split('\n'))
-                sb.AppendLine($"      {line}");
+                sb.AppendLine(CommandOutput.Detail($"    {line}"));
         }
         return sb.ToString().TrimEnd();
     }
@@ -404,7 +412,7 @@ public static class PrComments
         var array = new JsonArray();
         foreach (var comment in comments)
         {
-            array.Add(new JsonObject
+            array.Add((JsonNode)new JsonObject
             {
                 ["kind"] = comment.Kind switch
                 {

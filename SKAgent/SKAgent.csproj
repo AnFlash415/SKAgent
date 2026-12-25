@@ -9,30 +9,37 @@
     <InvariantGlobalization>false</InvariantGlobalization>
     <!-- 版本号：版本参数与启动横幅共用（语义化：主版本=阶段） -->
     <Version>0.7.0</Version>
+    <!-- AOT 就绪：开启裁剪/AOT/单文件分析器（只作用于本项目；警告等级不提升，遵守 Directory.Build.props 约定）。
+         JSON 一律走源生成上下文 Core/AppJsonContext.cs，一次性载荷直接写 JsonObject。 -->
+    <IsAotCompatible>true</IsAotCompatible>
+    <!-- Configuration.Bind 改由源生成器生成绑定代码（反射版 AOT 不可用） -->
+    <EnableConfigurationBindingGenerator>true</EnableConfigurationBindingGenerator>
   </PropertyGroup>
 
   <ItemGroup>
-    <!-- Semantic Kernel：Agent 内核、OpenAI 兼容连接器 -->
+    <!-- 配置绑定：AgentSettings（模型传输与工具层自写，见 Llm/，不依赖 Semantic Kernel） -->
     <PackageReference Include="Microsoft.Extensions.Configuration.Binder" Version="10.0.12" />
-    <PackageReference Include="Microsoft.SemanticKernel" Version="1.80.1" />
     <!-- 配置读取：appsettings.json -->
     <PackageReference Include="Microsoft.Extensions.Configuration.Json" Version="10.0.12" />
-    <!-- MCP 官方 C# SDK（微软维护）；工具到 KernelFunction 的适配在 Plugins/McpPlugin.cs 手写 -->
+    <!-- MCP 官方 C# SDK（微软维护）；工具到 ToolFunction 的适配在 Plugins/McpPlugin.cs 手写 -->
     <PackageReference Include="ModelContextProtocol" Version="2.2.0" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- 工具注册源生成器：[Tool] 描述符 / 无反射调用代码 / [ToolContract] 表（只作分析器，不进输出） -->
+    <ProjectReference Include="..\SKAgent.Generators\SKAgent.Generators.csproj" OutputItemType="Analyzer" ReferenceOutputAssembly="false" />
   </ItemGroup>
 
   <ItemGroup>
     <!-- 运行时复制配置与技能目录到输出目录 -->
     <None Update="appsettings.json" CopyToOutputDirectory="PreserveNewest" />
-    <None Update="Skills/**/*" CopyToOutputDirectory="PreserveNewest" />
-    <!-- 外部工具目录：每个子目录一个已登记工具（tools.json 为登记清单） -->
-    <None Update="Tool/**/*" CopyToOutputDirectory="PreserveNewest" />
-    <!-- 知识库目录：每分类一个 .md 文件（note_knowledge 自动沉淀，跟随构建拷贝） -->
-    <None Update="Knowledge/**/*" CopyToOutputDirectory="PreserveNewest" />
-    <!-- 自定义斜杠命令目录：每个 .md 一个命令（/名字 参数…，跟随构建拷贝） -->
-    <None Update="Commands/**/*" CopyToOutputDirectory="PreserveNewest" />
-    <!-- 命名子代理目录：每个 .md 一个子代理定义（frontmatter + 系统提示，跟随构建拷贝） -->
-    <None Update="Agents/**/*" CopyToOutputDirectory="PreserveNewest" />
+    <!-- 核心提示词（外置 Markdown，避免在 appsettings.json 里手写 \n 转义；缺失时回退配置里的 SystemPrompt） -->
+    <None Update="SKAgent.md" CopyToOutputDirectory="PreserveNewest" />
+    <!-- 五类资产（Skills / Tool / Commands / Agents / Knowledge）统一收在 .skagent/ 下，随构建整体拷贝。
+         运行期由 AgentService.ResolveAssetDir 按「运行目录/.skagent → 脚本目录/.skagent → 旧布局」解析；
+         旧的五个同级目录仍被识别（老安装照常可用），但不再从这里拷贝。 -->
+    <!-- 必须用 Include：MSBuild 的默认通配不遍历点开头的目录，Update 匹配不到任何文件。 -->
+    <None Include=".skagent/**/*" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
 </Project>

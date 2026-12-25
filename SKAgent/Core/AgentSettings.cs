@@ -38,36 +38,46 @@ public sealed class AgentSettings
     /// </summary>
     public string? AppendSystemPrompt { get; set; }
 
-    /// <summary>技能目录（相对运行目录）。</summary>
+    // 下面五个「资产目录」的取值都是**目录名**（不是绝对路径），实际位置由
+    // AgentService.ResolveAssetDir 按四层优先级解析：
+    //   ① <运行目录>/.skagent/<名字>   （csproj 用 Include=".skagent/**/*" 整体拷贝，跑的就是编出来的那份）
+    //   ② <脚本目录>/.skagent/<名字>   （源码树里的副本）
+    //   ③ <运行目录>/<名字>            （旧版五个同级目录的布局）
+    //   ④ <脚本目录>/<名字>            （旧版布局的源码树副本）
+    // 两处 .skagent 刻意排在旧布局之前：统一目录一旦存在就整体接管，不会一半新一半旧。
+
+    /// <summary>技能目录名（默认 <c>Skills</c>）。每个子目录一个 <c>SKILL.md</c>。</summary>
     public string SkillsDir { get; set; } = "Skills";
 
     /// <summary>
-    /// 外部工具目录（相对运行目录，与 Skills 同级，跟随构建拷贝）。
+    /// 外部工具目录名（默认 <c>Tool</c>），与 Skills 同级。
     /// 这里只放**可执行文件**；登记清单 tools.json / .pids.json / NOTES.md 在 <c>&lt;StateDir&gt;/tools/</c>。
     /// </summary>
     public string ToolsDir { get; set; } = "Tool";
 
     /// <summary>
-    /// **旧版**知识库目录（相对运行目录，每分类一个 .md 文件）。
+    /// **旧版**知识库目录名（默认 <c>Knowledge</c>，每分类一个 .md 文件）。
     /// 现在知识库存放于 <c>&lt;StateDir&gt;/knowledge/</c>（运行时积累的用户数据，不随构建清理消失）；
     /// 这个配置只用于首次启动时把旧位置已有的 .md 复制过去（只复制、不删旧文件）。
+    /// 旧位置候选依次为 <c>&lt;脚本目录&gt;/.skagent/Knowledge</c>、<c>&lt;运行目录&gt;/Knowledge</c>、
+    /// <c>&lt;脚本目录&gt;/Knowledge</c>，因此不经过 <see cref="SkillsDir"/> 那套四层解析。
     /// </summary>
     public string KnowledgeDir { get; set; } = "Knowledge";
 
     /// <summary>
-    /// 自定义斜杠命令目录（相对运行目录，与 Skills/Tool 同级；每个 .md 一个命令）。
-    /// 另外也会读取 WorkingRoot 下的 `.claude/commands/`（与 Claude Code 兼容），同名以运行目录为准。
+    /// 自定义斜杠命令目录名（默认 <c>Commands</c>，与 Skills/Tool 同级；每个 .md 一个命令）。
+    /// 另外也会读取 WorkingRoot 下的 `.claude/commands/`（与 Claude Code 兼容），同名以本目录为准。
     /// </summary>
     public string CommandsDir { get; set; } = "Commands";
 
     /// <summary>
-    /// 子代理定义目录（相对运行目录，与 Skills/Tool 同级；每个 .md 一个命名子代理）。
-    /// 另外也会读取 WorkingRoot 下的 `.claude/agents/`（与 Claude Code 兼容），同名以运行目录为准。
+    /// 子代理定义目录名（默认 <c>Agents</c>，与 Skills/Tool 同级；每个 .md 一个命名子代理）。
+    /// 另外也会读取 WorkingRoot 下的 `.claude/agents/`（与 Claude Code 兼容），同名以本目录为准。
     /// </summary>
     public string AgentsDir { get; set; } = "Agents";
 
     /// <summary>
-    /// 自定义输出风格目录（相对运行目录，与 Skills/Tool 同级；每个 .md 一个风格）。
+    /// 自定义输出风格目录名（默认 <c>OutputStyles</c>，与 Skills/Tool 同级；每个 .md 一个风格）。
     /// 另外也会读取 WorkingRoot 下的 `.claude/output-styles/`（与 Claude Code 兼容）。
     /// </summary>
     public string OutputStylesDir { get; set; } = "OutputStyles";
@@ -84,18 +94,20 @@ public sealed class AgentSettings
 
     /// <summary>
     /// 运行时状态目录（会话 / 检查点 / 输入历史 / 权限 / 钩子）。
-    /// 留空 = 用户级默认位置 <c>%LOCALAPPDATA%\SKAgent\state\&lt;项目名&gt;-&lt;路径哈希&gt;</c>
-    /// （Linux 为 <c>$XDG_STATE_HOME/skagent/state/…</c>），**不放在 bin 构建产物目录里**
-    /// ——否则 <c>dotnet clean</c> 或删除 bin 会连用户数据一起清掉。
+    /// 留空 = 用户级默认位置 <c>~/.skagent/&lt;项目名&gt;-&lt;路径哈希&gt;</c>（三个平台统一），
+    /// **不放在 bin 构建产物目录里**——否则 <c>dotnet clean</c> 或删除 bin 会连用户数据一起清掉。
+    /// 旧版本在 <c>%LOCALAPPDATA%\SKAgent\state\…</c>，首次启动会自动复制过来（只复制不删）。
     /// 相对路径以 WorkingRoot 为基准；写绝对路径可把状态放到别的盘。
     /// </summary>
     public string StateDir { get; set; } = "";
 
-    /// <summary>生成技能时扫描的项目根目录（相对运行目录）。</summary>
-    public string ProjectRoot { get; set; } = "..";
-
-    /// <summary>请求超时秒数。</summary>
-    public double TimeoutSeconds { get; set; } = 120;
+    /// <summary>
+    /// 单次模型请求的超时秒数（<see cref="HttpClient"/> 级别）。
+    /// 默认 300：真实的编码任务里，长上下文请求经常超过 2 分钟，而 120 秒超时会被误记成
+    /// 「用户自己中断」（两者抛的是同一个 <c>TaskCanceledException</c>），白白烧掉一整轮。
+    /// 经常超时就再调大，或配置 <see cref="FallbackModel"/>。
+    /// </summary>
+    public double TimeoutSeconds { get; set; } = 300;
 
     /// <summary>
     /// 修改已有文件（覆盖写/追加/删除）前是否要求用户确认。
@@ -110,6 +122,18 @@ public sealed class AgentSettings
     /// 为 false 时恒为 auto（兼容旧配置）。
     /// </summary>
     public string ApprovalMode { get; set; } = "ask";
+
+    /// <summary>
+    /// <c>show_intent</c> 展示计划后是否弹「这份计划可以吗」的阻塞确认框：
+    /// <c>auto</c>（默认，展示即继续——用户随时可以用一句话改方向）/ <c>ask</c>（弹框，等到回答再动手）。
+    ///
+    /// 默认是 <c>auto</c>，因为 <c>SKAgent.md</c> 承诺的就是「默认不等待确认、展示后继续执行」，
+    /// 而实测会话 20261126-214748 里这个框阻塞了 868.9 秒（占整场 43%），用户并不在看。
+    /// 想要「每份计划都先点头」的用法（高风险项目 / 演示）把它设成 <c>ask</c>：
+    /// 届时「按计划做 / 只做只读侦察 / 先别动」三项照旧，只读侦察仍会由程序置位本轮只读。
+    /// 不受此开关影响的一档是 <c>executor == NewBackground</c>——那是方案级决定，永远阻塞。
+    /// </summary>
+    public string PlanConfirmMode { get; set; } = "auto";
 
     /// <summary>
     /// 文件工具遇到可访问目录**之外**的路径时怎么办：<c>ask</c>（默认，交互终端里就地问一次，
@@ -140,6 +164,14 @@ public sealed class AgentSettings
     public int ProjectConventionsMaxChars { get; set; } = 12000;
 
     /// <summary>
+    /// 是否把本机工具链（PATH 上的 node/python/go…、npm 全局包目录、npx 缓存、cargo registry 等）
+    /// 注入系统提示。这些由程序从 PATH + 环境变量 + 跨平台默认布局推导（零进程，几十次 stat），
+    /// 目的是让模型不用再递归遍历磁盘去找包。关掉它只是少了「本机探到的」那几行，
+    /// 各生态的自述命令表仍然保留（那部分与机器无关）。见 <see cref="ToolchainFacts"/>。
+    /// </summary>
+    public bool LoadToolchainFacts { get; set; } = true;
+
+    /// <summary>
     /// 工具白名单（函数名，大小写不敏感）。非空时**只有**清单里的工具可执行；
     /// 空数组 = 不启用白名单。与 <see cref="DeniedTools"/> 同时配置时黑名单优先。
     /// </summary>
@@ -166,8 +198,13 @@ public sealed class AgentSettings
     /// <summary>温度。</summary>
     public double Temperature { get; set; } = 0.3;
 
-    /// <summary>最大输出 Token。</summary>
-    public int MaxTokens { get; set; } = 8192;
+    /// <summary>
+    /// 单次回复的最大输出 Token。
+    /// 默认 16384：8192 时稍长一点的文件/模板就会被 <c>finish_reason=length</c> 截断
+    /// （正文看着正常、其实半句话没了），而自动续写只有两次机会。
+    /// 网关不支持这么大的输出时，把它调回 8192 即可。
+    /// </summary>
+    public int MaxTokens { get; set; } = 16384;
 
     /// <summary>
     /// 单轮对话允许的工具调用步数上限（默认 150）。达到上限后禁用工具再问一次，
@@ -213,10 +250,11 @@ public sealed class AgentSettings
     public int MaxParallelSubagents { get; set; } = 4;
 
     /// <summary>
-    /// 单个子代理的整体超时（秒，默认 120，夹取 10~3600）。到点后中断子代理，并用一次无工具的
+    /// 单个子代理的整体超时（秒，默认 300，夹取 10~3600）。到点后中断子代理，并用一次无工具的
     /// 短调用把已获得的阶段性结论收尾（避免几十秒的调研成果随超时一起丢掉）。
+    /// 必须不小于 <see cref="TimeoutSeconds"/>：否则单次模型请求还在跑，子代理预算就先到期了。
     /// </summary>
-    public int SubagentTimeoutSeconds { get; set; } = 120;
+    public int SubagentTimeoutSeconds { get; set; } = 300;
 
     /// <summary>
     /// 模型单价（键为模型名，大小写不敏感），单位：美元 / 百万 token。
@@ -225,8 +263,10 @@ public sealed class AgentSettings
     public Dictionary<string, ModelPricing> ModelPricing { get; set; } = [];
 
     /// <summary>
-    /// 会话历史累计上下文 Token 阈值（估算单位，默认 120000）。超过该值后自动把旧对话压缩为摘要
+    /// 会话历史累计上下文 **token** 阈值（默认 120000）。超过该值后自动把旧对话压缩为摘要
     /// （丢弃旧历史、只保留摘要 + 后续对话），防止上下文无限膨胀导致模型"延续旧任务"。
+    /// 口径是 token：比较时用网关返回的 <c>prompt_tokens</c> 校准过的用量（<see cref="ContextCalibration"/>），
+    /// 不是按字符累加的原始估算单位——后者对中文普遍高估 1.3–1.9 倍，直接比会让压缩提前好几倍。
     /// 0/负数 = 关闭自动压缩（仅靠消息条数截断）。
     /// </summary>
     public int MaxContextTokens { get; set; } = 120000;
@@ -275,7 +315,8 @@ public sealed class AgentSettings
 
     /// <summary>
     /// web_search 的搜索端点（SearXNG 兼容的 JSON 接口，如 <c>https://searx.example.com/search</c>）。
-    /// 也可写含 <c>{query}</c> 占位符的模板；留空表示未配置，此时 web_search 返回配置指引。
+    /// 也可写含 <c>{query}</c> 占位符的模板；留空表示未配置——此时**不注册也不暴露 web_search 工具**
+    /// （只保留 http_get / http_post / web_fetch），避免模型反复调用一个只会返回「搜索未配置」的工具。
     /// </summary>
     public string? WebSearchEndpoint { get; set; }
 
@@ -306,6 +347,17 @@ public sealed class AgentSettings
     /// 配置项恒为启用且优先于 <c>&lt;StateDir&gt;/plugins.json</c> 的持久化增量；见 <see cref="PluginManifest"/>。
     /// </summary>
     public List<string> PluginDirs { get; set; } = [];
+
+    /// <summary>
+    /// 要关闭的启发式提醒（按 <see cref="NudgeGate"/> 的 id 写，如 <c>["intent","todo"]</c>）。
+    /// 默认空 = 全部开启。**安全类护栏不在可关闭范围内**（覆写缩短保护、危险命令护栏、
+    /// 重复失败拦截）——点名关闭会被拒绝并提示，不会静默失效。
+    /// <para>
+    /// 关掉的只是「注入」，计数照常推进：重新打开后行为可预期，也不会拖累相邻提醒。
+    /// 用 <c>/nudges</c> 看全部 id 与当前命中次数——命中率是判断某条启发式该删该调的**唯一依据**。
+    /// </para>
+    /// </summary>
+    public string[] DisabledNudges { get; set; } = [];
 
     /// <summary>
     /// 跨轮目标（Goal）自动续行的最大轮数，默认 32（夹取 1~256）。

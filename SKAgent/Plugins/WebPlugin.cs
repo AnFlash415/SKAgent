@@ -5,7 +5,8 @@ using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
-using Microsoft.SemanticKernel;
+using SKAgent.Llm;
+using SKAgent.Core;
 
 namespace SKAgent.Plugins;
 
@@ -13,16 +14,31 @@ namespace SKAgent.Plugins;
 /// 远程访问插件：让 Agent 具备发起 HTTP 请求的能力（GET / POST / 网页抓取），
 /// 可访问远程接口或网页，避免依赖外部环境。
 /// </summary>
-public sealed class WebPlugin
+public sealed partial class WebPlugin
 {
-    private static readonly HttpClient _http = new(new HttpClientHandler
+    private static readonly HttpClient _http = CreateHttpClient();
+
+    /// <summary>
+    /// 构建共享 HttpClient。**必须带 User-Agent**：.NET 不再自动发送默认 UA，
+    /// 而不少站点（实测 www.usr.cn 的 nginx）对缺失 UA 的请求直接返回 500，
+    /// 表现为「抓取网页一直失败」，带任意非空 UA 即恢复 200。
+    /// 静态单例 + <see cref="SocketsHttpHandler.PooledConnectionLifetime"/>：连接池里的连接定期换新，
+    /// 长时间运行的会话才能感知 DNS 变化（否则一直连旧 IP）。
+    /// 关闭自动重定向，由 <see cref="SendCheckedAsync"/> 逐跳校验后手动跟随。
+    /// </summary>
+    private static HttpClient CreateHttpClient()
     {
-        AllowAutoRedirect = true,
-        MaxAutomaticRedirections = 5,
-    })
-    {
-        Timeout = Timeout.InfiniteTimeSpan,   // 超时由每次请求的 CancellationToken 控制（可配置）
-    };
+        var client = new HttpClient(new SocketsHttpHandler
+        {
+            AllowAutoRedirect = false,
+            PooledConnectionLifetime = TimeSpan.FromMinutes(5),
+        })
+        {
+            Timeout = Timeout.InfiniteTimeSpan,   // 超时由每次请求的 CancellationToken 控制（可配置）
+        };
+        client.DefaultRequestHeaders.TryAddWithoutValidation("User-Agent", ProductInfoHandler.UserAgent);
+        return client;
+    }
 
     /// <summary>单次下载的字节上限：超过即停止读取并提示，避免把几 MB 内容塞进上下文或内存。</summary>
     private const int MaxDownloadBytes = 4 * 1024 * 1024;
@@ -47,7 +63,8 @@ public sealed class WebPlugin
     static WebPlugin()
     {
         // 网页/接口常见 GBK/GB2312；未注册 provider 时 Encoding.GetEncoding("gbk") 会抛异常。
-        Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
+        // 注册统一收口到 FileSystemPlugin（同一进程只注册一次）。
+        FileSystemPlugin.EnsureCodePagesRegistered();
     }
 
     /// <summary>缓存条目上限（超出时按抓取时间淘汰最旧的）。</summary>
@@ -170,6 +187,74 @@ public sealed class WebPlugin
         return null;
     }
 
+    /// <summary>手动跟随重定向的最大跳数（超过后原样返回最后一个 3xx，与 HttpClient 自动跟随一致）。</summary>
+    internal const int MaxRedirects = 5;
+
+    /// <summary>
+    /// 发请求并手动跟随重定向，**每一跳都过 <see cref="CheckUrl"/>**。自动重定向只校验首个 URL——
+    /// 公网地址 302 到 127.0.0.1 / 内网服务或被禁域名，就能绕过私网开关与域名策略。
+    /// 语义对齐 SocketsHttpHandler：303（HEAD 除外）以及 300/301/302 上的 POST 改为无请求体的 GET，
+    /// 307/308 保留方法与请求体；无 Location、非 http(s)、https→http 降级时不跟随，原样返回 3xx；
+    /// 跟随后的请求不带 Authorization（避免把凭据送给跳转目标）。
+    /// 返回 (响应, null)，或某一跳被策略拦截时返回 (null, 拒绝说明)。调用方负责释放响应。
+    /// </summary>
+    private async Task<(HttpResponseMessage? Response, string? Denied)> SendCheckedAsync(
+        HttpMethod method, Uri uri, string? jsonBody, Action<HttpRequestMessage>? configure,
+        HttpCompletionOption completion, CancellationToken ct)
+    {
+        for (var hop = 0; ; hop++)
+        {
+            var req = new HttpRequestMessage(method, uri);
+            try
+            {
+                if (jsonBody is not null)
+                    req.Content = new StringContent(jsonBody, Encoding.UTF8, "application/json");
+                configure?.Invoke(req);
+            }
+            catch
+            {
+                req.Dispose();
+                throw;
+            }
+            if (hop > 0)
+                req.Headers.Remove("Authorization");
+
+            HttpResponseMessage resp;
+            try
+            {
+                resp = await _http.SendAsync(req, completion, ct);
+            }
+            catch
+            {
+                req.Dispose();
+                throw;
+            }
+
+            var status = (int)resp.StatusCode;
+            if (hop >= MaxRedirects || status is not (300 or 301 or 302 or 303 or 307 or 308)
+                || resp.Headers.Location is not { } location)
+                return (resp, null);
+
+            var next = location.IsAbsoluteUri ? location : new Uri(uri, location);
+            if (next.Scheme is not ("http" or "https")
+                || (uri.Scheme == Uri.UriSchemeHttps && next.Scheme == Uri.UriSchemeHttp))
+                return (resp, null);
+
+            resp.Dispose();
+            req.Dispose();
+            if (CheckUrl(next) is { } denied)
+                return (null, $"重定向被拦截（{uri} → {next}）。{denied}");
+
+            if ((status == 303 && method != HttpMethod.Head)
+                || (status is 300 or 301 or 302 && method == HttpMethod.Post))
+            {
+                method = HttpMethod.Get;
+                jsonBody = null;
+            }
+            uri = next;
+        }
+    }
+
     private CacheEntry? TryGetCache(string key, out int ageMinutes)
     {
         ageMinutes = 0;
@@ -198,7 +283,7 @@ public sealed class WebPlugin
     }
 
     /// <summary>发起 HTTP GET 请求并返回响应文本。</summary>
-    [KernelFunction("http_get")]
+    [Tool("http_get")]
     [ToolContract("发起 HTTP GET",
         "响应可能是整页 HTML/JSON，只取需要的内容；读网页正文请用 web_fetch（会转成可读文本）。",
         "响应默认只返回前 10000 字符，超长时按提示用 offset 续读，不要对同一 URL 反复整篇请求。",
@@ -219,7 +304,12 @@ public sealed class WebPlugin
         try
         {
             using var cts = MakeCts(cancellationToken);
-            using var resp = await _http.GetAsync(uri, cts.Token);
+            var sent = await SendCheckedAsync(HttpMethod.Get, uri, null, null,
+                HttpCompletionOption.ResponseContentRead, cts.Token);
+            if (sent.Denied is not null)
+                return sent.Denied;
+            using var resp = sent.Response!;
+            using var req = resp.RequestMessage;   // 释放最后一跳的请求
             return $"HTTP {(int)resp.StatusCode}\n{await ReadResultAsync(resp, cts.Token, offset, maxChars)}";
         }
         catch (OperationCanceledException)
@@ -235,7 +325,7 @@ public sealed class WebPlugin
     }
 
     /// <summary>发起 HTTP POST 请求（JSON 请求体），返回响应文本。</summary>
-    [KernelFunction("http_post")]
+    [Tool("http_post")]
     [ToolContract("发起 HTTP POST",
         "响应默认只返回前 10000 字符，超长时按提示用 offset 续读，不要对同一接口反复整篇请求。",
         Quiet = true)]
@@ -254,9 +344,13 @@ public sealed class WebPlugin
 
         try
         {
-            var content = new StringContent(jsonBody ?? "{}", Encoding.UTF8, "application/json");
             using var cts = MakeCts(cancellationToken);
-            using var resp = await _http.PostAsync(uri, content, cts.Token);
+            var sent = await SendCheckedAsync(HttpMethod.Post, uri, jsonBody ?? "{}", null,
+                HttpCompletionOption.ResponseContentRead, cts.Token);
+            if (sent.Denied is not null)
+                return sent.Denied;
+            using var resp = sent.Response!;
+            using var req = resp.RequestMessage;   // 释放最后一跳的请求（连同 JSON 请求体）
             return $"HTTP {(int)resp.StatusCode}\n{await ReadResultAsync(resp, cts.Token, offset, maxChars)}";
         }
         catch (OperationCanceledException)
@@ -275,7 +369,7 @@ public sealed class WebPlugin
     /// 抓取网页并转成可读正文。HTML 会去掉脚本/样式/注释、块级标签转换行、解码实体、压缩空行；
     /// JSON/纯文本原样返回。正文过长时可用 offset 分页续读，避免一次吞下整页。
     /// </summary>
-    [KernelFunction("web_fetch")]
+    [Tool("web_fetch")]
     [ToolContract("抓取网页并转成可读正文",
         "读文档/接口说明页时用它，不要用 http_get 直接吞整页 HTML（脚本样式会浪费大量上下文）。",
         "正文很长时用 offset 续读，不要反复抓同一页。",
@@ -308,13 +402,20 @@ public sealed class WebPlugin
             try
             {
                 using var cts = MakeCts(cancellationToken);
-                using var resp = await _http.GetAsync(uri, HttpCompletionOption.ResponseHeadersRead, cts.Token);
+                var sent = await SendCheckedAsync(HttpMethod.Get, uri, null, null,
+                    HttpCompletionOption.ResponseHeadersRead, cts.Token);
+                if (sent.Denied is not null)
+                    return sent.Denied;
+                using var resp = sent.Response!;
+                using var req = resp.RequestMessage;   // 释放最后一跳的请求
                 var (bytes, overflow) = await ReadCappedAsync(resp, cts.Token);
                 entry = new CacheEntry(bytes, overflow, (int)resp.StatusCode,
                     resp.Content.Headers.ContentType?.ToString() ?? "",
                     resp.RequestMessage?.RequestUri?.ToString() ?? url,
                     DateTime.UtcNow);
-                PutCache(cacheKey, entry);
+                // 只缓存成功响应：错误页（尤其 5xx）缓存十分钟会把一次瞬时故障放大成「一直失败」。
+                if (resp.IsSuccessStatusCode)
+                    PutCache(cacheKey, entry);
             }
             catch (OperationCanceledException)
             {
@@ -372,7 +473,7 @@ public sealed class WebPlugin
     /// 联网搜索：调用配置好的 SearXNG 兼容 JSON 端点，返回「标题 / URL / 摘要」清单，
     /// 让模型先定位候选页面，再用 web_fetch 精读。未配置端点时给出配置指引而不是报错。
     /// </summary>
-    [KernelFunction("web_search")]
+    [Tool("web_search")]
     [ToolContract("联网搜索网页",
         "需要最新/外部信息（版本、文档、新闻）时先用 web_search 拿候选链接，再用 web_fetch 精读命中的页面。",
         "搜索结果只有标题/URL/摘要，不要把它当正文引用；结论要回到原页面确认。",
@@ -401,13 +502,17 @@ public sealed class WebPlugin
 
         try
         {
-            using var req = new HttpRequestMessage(HttpMethod.Get, uri);
-            req.Headers.Accept.ParseAdd("application/json");
-            if (_searchApiKey is not null)
-                req.Headers.TryAddWithoutValidation("Authorization", $"Bearer {_searchApiKey}");
-
             using var cts = MakeCts(cancellationToken);
-            using var resp = await _http.SendAsync(req, cts.Token);
+            var sent = await SendCheckedAsync(HttpMethod.Get, uri, null, req =>
+            {
+                req.Headers.Accept.ParseAdd("application/json");
+                if (_searchApiKey is not null)
+                    req.Headers.TryAddWithoutValidation("Authorization", $"Bearer {_searchApiKey}");
+            }, HttpCompletionOption.ResponseContentRead, cts.Token);
+            if (sent.Denied is not null)
+                return sent.Denied;
+            using var resp = sent.Response!;
+            using var req = resp.RequestMessage;   // 释放最后一跳的请求
             if (!resp.IsSuccessStatusCode)
                 return $"搜索失败: HTTP {(int)resp.StatusCode}（{uri.Host}）";
 
@@ -725,34 +830,43 @@ public sealed class WebPlugin
             && (char.IsLetter(head[1]) || head[1] is '!' or '?');
     }
 
-    private static readonly Regex RxComment = new(@"<!--.*?-->",
-        RegexOptions.Singleline | RegexOptions.Compiled);
+    [GeneratedRegex(@"<!--.*?-->",
+        RegexOptions.Singleline)]
+    private static partial Regex RxComment { get; }
 
-    private static readonly Regex RxNoise = new(
+    [GeneratedRegex(
         @"<(script|style|noscript|template|svg|iframe|object|canvas)\b[^>]*>.*?</\1\s*>",
-        RegexOptions.IgnoreCase | RegexOptions.Singleline | RegexOptions.Compiled);
+        RegexOptions.IgnoreCase | RegexOptions.Singleline)]
+    private static partial Regex RxNoise { get; }
 
-    private static readonly Regex RxTitle = new(
+    [GeneratedRegex(
         @"<title\b[^>]*>(.*?)</title>",
-        RegexOptions.IgnoreCase | RegexOptions.Singleline | RegexOptions.Compiled);
+        RegexOptions.IgnoreCase | RegexOptions.Singleline)]
+    private static partial Regex RxTitle { get; }
 
-    private static readonly Regex RxListItem = new(
+    [GeneratedRegex(
         @"<\s*li\b[^>]*>",
-        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        RegexOptions.IgnoreCase)]
+    private static partial Regex RxListItem { get; }
 
-    private static readonly Regex RxBlockTag = new(
+    [GeneratedRegex(
         @"<\s*/?\s*(p|div|br|tr|h[1-6]|section|article|header|footer|nav|main|aside|table|ul|ol|blockquote|pre|hr|form|figure)\b[^>]*>",
-        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        RegexOptions.IgnoreCase)]
+    private static partial Regex RxBlockTag { get; }
 
-    private static readonly Regex RxCellTag = new(
+    [GeneratedRegex(
         @"<\s*/?\s*(td|th)\b[^>]*>",
-        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        RegexOptions.IgnoreCase)]
+    private static partial Regex RxCellTag { get; }
 
-    private static readonly Regex RxAnyTag = new(@"<[^>]+>",
-        RegexOptions.Singleline | RegexOptions.Compiled);
+    [GeneratedRegex(@"<[^>]+>",
+        RegexOptions.Singleline)]
+    private static partial Regex RxAnyTag { get; }
 
-    private static readonly Regex RxBlankLines = new(@"\n{3,}", RegexOptions.Compiled);
-    private static readonly Regex RxSpaces = new(@"[ \t\u00A0]{2,}", RegexOptions.Compiled);
+    [GeneratedRegex(@"\n{3,}")]
+    private static partial Regex RxBlankLines { get; }
+    [GeneratedRegex(@"[ \t\u00A0]{2,}")]
+    private static partial Regex RxSpaces { get; }
 
     /// <summary>提取页面标题（解码实体、压缩空白）；没有则返回空串。</summary>
     internal static string ExtractTitle(string html)

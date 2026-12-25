@@ -277,61 +277,83 @@ public static class UsageStats
 
         var scope = days > 0 ? $"近 {days} 天" : "全部";
         var sb = new StringBuilder();
-        sb.AppendLine($"  用量统计（{scope}，共 {report.Sessions} 个会话 · {report.Turns} 轮）");
+        sb.AppendLine(CommandOutput.Section($"用量统计（{scope}，共 {report.Sessions} 个会话 · {report.Turns} 轮）"));
 
         if (report.Sessions == 0 || (report.Total.Requests == 0 && report.Total.TotalTokens == 0))
         {
-            sb.AppendLine("  （还没有用量记录：每轮结束会把 role=usage 记录写进会话文件）");
+            sb.AppendLine(CommandOutput.Hint("（还没有用量记录：每轮结束会把 role=usage 记录写进会话文件）"));
             return sb.ToString().TrimEnd();
         }
 
-        sb.AppendLine($"  合计      : {TokenUsageFormatter.Format(report.Total)}");
-        sb.AppendLine($"  请求次数  : {N(report.Total.Requests)}");
+        // 键值行统一 `  - 标签：值`：状态槽（`  `）之后自带条目符号，冒号用全角——
+        // 旧写法靠空格对齐（`合计      : `）在中文标签宽度变化时会整列错开。
+        sb.AppendLine(CommandOutput.Detail($"- 合计：{TokenUsageFormatter.Format(report.Total)}"));
+        sb.AppendLine(CommandOutput.Detail($"- 请求次数：{N(report.Total.Requests)}"));
 
         if (report.TotalCost is { } cost)
         {
             var note = report.UnpricedModels > 0
                 ? $"（{report.UnpricedModels} 个模型未配置单价，仅统计已配置的）"
                 : "（按 ModelPricing，美元 / 百万 token）";
-            sb.AppendLine($"  费用估算  : {TokenCost.Format(cost)}{note}");
+            sb.AppendLine(CommandOutput.Detail($"- 费用估算：{TokenCost.Format(cost)}{note}"));
         }
         else
         {
-            sb.AppendLine("  费用估算  : 未配置 ModelPricing，无法估算（在 appsettings.json 的 ModelPricing 里填 InputPerMillion / OutputPerMillion）");
+            sb.AppendLine(CommandOutput.Detail("- 费用估算：未配置 ModelPricing，无法估算金额（token 统计照常可用）。"));
+            // 与 /cost 同一口径：按实际出现过的模型名给出可粘贴的骨架，价格留给用户填（不猜）。
+            var unpriced = report.ByModel
+                .Where(m => m.Cost is null)
+                .Select(m => m.Key)
+                .OrderBy(k => k, StringComparer.Ordinal)
+                .ToList();
+            if (unpriced.Count > 0)
+            {
+                sb.AppendLine(CommandOutput.Hint("填进 appsettings.json（美元 / 百万 token；<…> 是要你替换的占位符，替换后才是合法 JSON）："));
+                sb.AppendLine(CommandOutput.Detail("  \"ModelPricing\": {"));
+                for (var i = 0; i < unpriced.Count; i++)
+                {
+                    var comma = i == unpriced.Count - 1 ? "" : ",";
+                    sb.AppendLine(CommandOutput.Detail(
+                        $"    \"{unpriced[i]}\": {{ \"InputPerMillion\": <输入单价>, \"OutputPerMillion\": <输出单价> }}{comma}"));
+                }
+                sb.AppendLine(CommandOutput.Detail("  }"));
+            }
         }
 
         if (report.ByModel.Count > 0)
         {
-            sb.AppendLine("  按模型    :");
-            var width = report.ByModel.Max(m => m.Key.Length);
+            sb.AppendLine(CommandOutput.Head("按模型"));
+            // 按显示宽度补齐：模型名通常是 ASCII，但本地部署名可能带中文，PadRight 会错列。
+            var width = report.ByModel.Max(m => ContextReport.DisplayWidth(m.Key));
             foreach (var m in report.ByModel)
             {
                 var price = m.Cost is { } c
                     ? "，" + TokenCost.Format(c)
                     : "，未配置单价";
-                sb.AppendLine($"    {m.Key.PadRight(width)}  {TokenUsageFormatter.Format(m.Usage)}（{N(m.Usage.Requests)} 次）{price}");
+                sb.AppendLine(CommandOutput.Detail(
+                    $"- {ContextReport.PadRightDisplay(m.Key, width)}  {TokenUsageFormatter.Format(m.Usage)}（{N(m.Usage.Requests)} 次）{price}"));
             }
         }
 
         if (report.ByDay.Count > 0)
         {
-            sb.AppendLine("  按天      :");
+            sb.AppendLine(CommandOutput.Head("按天"));
             foreach (var d in report.ByDay.Take(MaxDayRows))
             {
-                sb.AppendLine($"    {d.Key}  输入 {N(d.Usage.PromptTokens)} / 输出 {N(d.Usage.CompletionTokens)}"
-                    + $" / 合计 {N(d.Usage.TotalTokens)} tokens（{N(d.Usage.Requests)} 次）");
+                sb.AppendLine(CommandOutput.Detail($"- {d.Key}  输入 {N(d.Usage.PromptTokens)} / 输出 {N(d.Usage.CompletionTokens)}"
+                    + $" / 合计 {N(d.Usage.TotalTokens)} tokens（{N(d.Usage.Requests)} 次）"));
             }
             if (report.ByDay.Count > MaxDayRows)
-                sb.AppendLine($"    （更早的 {report.ByDay.Count - MaxDayRows} 天已省略）");
+                sb.AppendLine(CommandOutput.Detail($"- …（更早的 {report.ByDay.Count - MaxDayRows} 天已省略）"));
         }
 
         if (report.SessionRows.Count > 0)
         {
-            sb.AppendLine("  最近会话  :");
+            sb.AppendLine(CommandOutput.Head("最近会话"));
             foreach (var r in report.SessionRows)
             {
                 var price = r.Cost is { } c ? $" · {TokenCost.Format(c)}" : "";
-                sb.AppendLine($"    {r.Id}  {r.Turns} 轮 · 合计 {N(r.Usage.TotalTokens)} tokens{price} · {r.LastActivity:MM-dd HH:mm}");
+                sb.AppendLine(CommandOutput.Detail($"- {r.Id}  {r.Turns} 轮 · 合计 {N(r.Usage.TotalTokens)} tokens{price} · {r.LastActivity:MM-dd HH:mm}"));
             }
         }
 

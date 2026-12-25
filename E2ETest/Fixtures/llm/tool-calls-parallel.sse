@@ -1,0 +1,18 @@
+data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"syn-model","choices":[{"index":0,"delta":{"role":"assistant","content":"先看两个文件。"},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"syn-model","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_r1","type":"function","function":{"name":"FileSystemPlugin-read","arguments":""}}]},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"syn-model","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"name":"_file","arguments":"{\"pa"}}]},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"syn-model","choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"id":"call_g2","type":"function","function":{"name":"FileSystemPlugin-glob","arguments":"{\"pattern\":"}}]},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"syn-model","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"th\":\"src/中文.txt\"}"}}]},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"syn-model","choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"function":{"arguments":"\"**/*.cs\"}"}}]},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"syn-model","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}
+
+data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"syn-model","choices":[],"usage":{"prompt_tokens":300,"completion_tokens":40,"total_tokens":340}}
+
+data: [DONE]
+

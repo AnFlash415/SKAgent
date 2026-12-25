@@ -59,7 +59,7 @@ public sealed class WorkflowParseResult
 ///     未命中的占位符原样保留（可能是模板文本，不误报）；
 ///   - maxParallel 夹取 1~16；节点的 maxSteps 0 = 用插件默认，>0 夹取 1~50。
 /// </summary>
-public static class WorkflowDefinitionParser
+public static partial class WorkflowDefinitionParser
 {
     public const int MaxNameChars = 80;
     public const int MaxDescriptionChars = 500;
@@ -78,11 +78,11 @@ public static class WorkflowDefinitionParser
     /// <summary>自动附加「上游结果」的总预算。</summary>
     public const int MaxUpstreamAppendChars = 24000;
 
-    private static readonly Regex NodeIdRegex =
-        new(@"^[\p{L}\p{N}_\-]{1,40}$", RegexOptions.Compiled | RegexOptions.CultureInvariant);
+    [GeneratedRegex(@"^[\p{L}\p{N}_\-]{1,40}$", RegexOptions.CultureInvariant)]
+    private static partial Regex NodeIdRegex { get; }
 
-    private static readonly Regex PlaceholderRegex =
-        new(@"\{\{([^{}]+)\}\}", RegexOptions.Compiled | RegexOptions.CultureInvariant);
+    [GeneratedRegex(@"\{\{([^{}]+)\}\}", RegexOptions.CultureInvariant)]
+    private static partial Regex PlaceholderRegex { get; }
 
     /// <summary>解析并校验工作流定义。任何情况下都不抛异常，失败原因放在 Errors 里。</summary>
     public static WorkflowParseResult Parse(string? json, int defaultMaxParallel = DefaultMaxParallel)

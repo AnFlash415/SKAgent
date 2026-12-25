@@ -482,10 +482,10 @@ public sealed class GoalStore
     {
         if (_goal is null) throw new GoalException("当前没有目标。");
         if (!SameId(goalId, _goal.Id))
-            throw new GoalException($"目标 ID 不匹配（当前 {_goal.Id}，你传的是 {goalId}）；请先 get_goal 读取最新状态。");
+            throw new GoalException($"目标 ID 不匹配（当前 {_goal.Id}，你传的是 {goalId}）；省略 goalId 即按当前目标执行。");
         if (revision != _goal.Revision)
             throw new GoalException(
-                $"目标版本已变化（当前 revision {_goal.Revision}，你传的是 {revision}）；请先 get_goal 读取最新状态再重试。");
+                $"目标版本已变化（当前 revision {_goal.Revision}，你传的是 {revision}）；省略 revision 即按当前版本执行，不必先 get_goal。");
         return _goal;
     }
 
@@ -564,15 +564,16 @@ public sealed class GoalStore
         if (goal is null)
             return "当前没有跨轮目标。用 /goal create <目标> 创建；创建后用 /goal resume 启用自动续行。";
 
+        // 键值行统一 `- 标签：值`（全角冒号）：调用方按行套状态槽，中文标签宽度变化时不会整列错开。
         var body = new System.Text.StringBuilder();
-        body.AppendLine($"目标：{goal.Objective}");
-        body.AppendLine($"状态：{PhaseLabel(goal.Phase)}（{PhaseName(goal.Phase)}）");
-        body.AppendLine($"轮次：{goal.RoundsStarted}/{goal.MaxGoalRounds}");
-        body.AppendLine(armed ? "自动续行：已启用" : "自动续行：未启用（/goal resume 启用）");
+        body.AppendLine($"- 目标：{goal.Objective}");
+        body.AppendLine($"- 状态：{PhaseLabel(goal.Phase)}（{PhaseName(goal.Phase)}）");
+        body.AppendLine($"- 轮次：{goal.RoundsStarted}/{goal.MaxGoalRounds}");
+        body.AppendLine(armed ? "- 自动续行：已启用" : "- 自动续行：未启用（/goal resume 启用）");
         if (goal.BlockedReason is { } reason)
-            body.Append($"阻塞原因：{reason.Code} — {reason.Message}");
+            body.Append($"- 阻塞原因：{reason.Code} — {reason.Message}");
         else
-            body.Append($"ID：{goal.Id}（revision {goal.Revision}）");
+            body.Append($"- ID：{goal.Id}（revision {goal.Revision}）");
         return body.ToString();
     }
 }

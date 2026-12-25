@@ -18,8 +18,8 @@ namespace SKAgent.Core;
 /// </summary>
 public static class StatusLineFormatter
 {
-    /// <summary>默认模板：模型 + 上下文占用 + 待办进度。</summary>
-    public const string DefaultTemplate = "{model} · 上下文 {context} · 待办 {todos}";
+    /// <summary>默认模板：模型 + 上下文占用 + 待办进度。分隔符只用 ASCII ` | `（`·` 是 East-Asian Ambiguous）。</summary>
+    public const string DefaultTemplate = "{model} | 上下文 {context} | 待办 {todos}";
 
     /// <summary>关闭状态栏的取值（<c>/statusline off</c>，大小写不敏感）。</summary>
     public const string OffValue = "off";
@@ -75,11 +75,14 @@ public static class StatusLineFormatter
         return text.ReplaceLineEndings(" ").Trim();
     }
 
-    /// <summary>上下文占用的短描述（<c>{context}</c> 的值）。设了阈值用百分比，否则用估算单位。</summary>
+    /// <summary>
+    /// 上下文占用的短描述（<c>{context}</c> 的值）。设了阈值用百分比——那才有「还剩多少」的含义；
+    /// 没设阈值时给出带口径后缀的数（校准后是 token，未校准时是原始估算单位）。
+    /// </summary>
     public static string FormatContext(AgentService.ContextUsage usage)
         => usage.Limit > 0
             ? usage.Percent.ToString("0", CultureInfo.InvariantCulture) + "%"
-            : usage.Used.ToString("N0", CultureInfo.InvariantCulture) + " 单位";
+            : usage.Used.ToString("N0", CultureInfo.InvariantCulture) + (usage.Calibrated ? " token" : " 单位");
 
     /// <summary>可用占位符说明（<c>/statusline</c> 无参时展示）。</summary>
     public static string DescribePlaceholders() =>

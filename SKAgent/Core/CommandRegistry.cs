@@ -76,8 +76,8 @@ public static class CommandRegistry
         new("/reset", "", "清空会话历史", "清空会话历史", CommandOwner.Switch),
 
         // 改动审计与交付
-        new("/undo", "[条数|list]", "撤销 Agent 最近的文件改动",
-            "撤销 Agent 最近的文件改动（list 查看，--force 强制覆盖）", CommandOwner.Switch),
+        new("/undo", "[条数|list]", "撤销代理最近的文件改动",
+            "撤销代理最近的文件改动（list 查看，--force 强制覆盖）", CommandOwner.Switch),
         new("/diff", "[编号]", "审计本次会话的文件改动（汇总 / 单条 diff）",
             "审计本次会话的文件改动（无编号看汇总，有编号看完整 diff）", CommandOwner.Switch),
         new("/review", "[--model]", "交付前自检：规则扫描改动，--model 追加模型复核",
@@ -111,8 +111,15 @@ public static class CommandRegistry
             "跨会话统计（--days N 只看最近 N 天 / --json 结构化 / --limit N 工具排行条数）", CommandOwner.Switch),
         new("/usage", "[选项]", "跨会话 token 用量与费用（--days N / --json / --limit N）",
             "跨会话 token 用量与费用（--days N 只看最近 N 天 / --json 结构化 / --limit N 最近会话条数）", CommandOwner.Switch),
+        new("/timeline", "[会话ID] [选项]", "会话时间线：逐轮耗时与可疑点（--verbose / --gap 秒）",
+            "复盘一个会话（默认当前）：逐轮耗时、模型/工具/压缩用时，标出长停顿、压缩失败、叫停后继续动手、"
+            + "进度询问后收尾等可疑点（--verbose 附逐条事件 / --gap 秒 调整停顿阈值）", CommandOwner.Switch),
         new("/cost", "", "查看会话 token 用量与费用", "查看会话 token 用量与费用明细", CommandOwner.Switch),
-        new("/status", "", "查看模型、会话与上下文用量", "查看模型、会话与上下文用量", CommandOwner.Switch),
+        new("/nudges", "", "查看提醒/护栏开关与命中次数（id 可写进 DisabledNudges 关闭）",
+            "查看提醒与护栏：开关状态、本次进程命中次数、被关闭挡掉的次数；"
+            + "可关闭项把 id 写进 settings 的 DisabledNudges（如 [\"intent\",\"todo\"]），安全类不可关闭",
+            CommandOwner.Switch),
+        new("/status", "[full]", "查看模型、会话与上下文用量", "查看模型、会话与上下文用量（默认精简；/status full 看完整）", CommandOwner.Switch),
         new("/context", "", "查看上下文分类明细与占用条",
             "查看上下文分类明细（系统提示/工具定义/对话/工具结果/图片）", CommandOwner.Switch),
 
@@ -199,7 +206,8 @@ public static class CommandRegistry
     /// </summary>
     public static string BuildHelpText()
     {
-        var sb = new StringBuilder("命令:\n");
+        // 标题走 `* ` 槽、每条命令落 `  ` 明细槽——与同页脚注（输入/`!`命令/图片提示）同一条左边界
+        var sb = new StringBuilder(CommandOutput.Section("命令") + "\n");
         foreach (var cmd in All)
         {
             var args = cmd.HelpArgs ?? cmd.Args;

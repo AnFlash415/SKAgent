@@ -52,7 +52,8 @@ public delegate Task<WorkflowNodeExecution> WorkflowNodeExecutor(
 ///   - run-start : RunId/Name/NodeCount/MaxParallel
 ///   - node-start: RunId/Seq/NodeId/Phase（仅真正开始执行的节点）
 ///   - node-end  : RunId/Seq/NodeId/Phase/Outcome/Steps/DurationMs/Error（每个终态节点一条；
-///                 被跳过的节点 Seq=0、Outcome=skipped，没有对应的 node-start）
+///                 被跳过的节点、取消时尚未启动的节点 Seq=0，Outcome 分别为 skipped / cancelled，
+///                 没有对应的 node-start）；事件回调按单一消费者串行触发（并行节点同时结束也不会并发进入）
 ///   - run-end   : RunId/Name/Outcome(stopReason)/DurationMs/Error
 /// </summary>
 public sealed record WorkflowEvent(
@@ -107,11 +108,17 @@ public static class WorkflowRunner
         var pendingEvents = new List<WorkflowEvent>();
         var seq = 0;
 
+        var eventGate = new object();
+
         void Emit(WorkflowEvent evt)
         {
-            // 事件观察者（会话落盘/UI）出错不能影响调度
-            try { onEvent?.Invoke(evt); }
-            catch { }
+            // 事件观察者（会话落盘/UI）出错不能影响调度；并行节点的 node-end 会从多个线程同时到达，
+            // 观察者未必线程安全（如写会话文件/UI），统一串行化——不能握 sync（观察者可能重入读结果）
+            lock (eventGate)
+            {
+                try { onEvent?.Invoke(evt); }
+                catch { }
+            }
         }
 
         Emit(new WorkflowEvent("run-start", runId, definition.Name, definition.Nodes.Count, parallel));
@@ -168,7 +175,7 @@ public static class WorkflowRunner
 
                 Emit(new WorkflowEvent("node-start", runId, NodeId: node.Id, Phase: node.Phase, Seq: nodeSeq));
                 Console.Error.WriteLine(
-                    $"[Workflow] 节点启动 #{nodeSeq} {node.Id}{(node.Phase is null ? "" : $"（{node.Phase}）")}");
+                    $"[工作流] 节点启动 #{nodeSeq} {node.Id}{(node.Phase is null ? "" : $"（{node.Phase}）")}");
 
                 var expanded = WorkflowDefinitionParser.ExpandTask(definition, node, UpstreamOutputs(node.DependsOn));
                 var exec = await executor(node, expanded, cancellationToken);
@@ -180,21 +187,21 @@ public static class WorkflowRunner
                     nodeSw.ElapsedMilliseconds, failed ? exec.Error : null,
                     failed ? "failed" : "completed");
                 Console.Error.WriteLine(
-                    $"[Workflow] 节点完成 #{nodeSeq} {node.Id}（{(failed ? "失败" : "成功")}，{exec.Steps} 步，{nodeSw.ElapsedMilliseconds}ms）");
+                    $"[工作流] 节点完成 #{nodeSeq} {node.Id}（{(failed ? "失败" : "成功")}，{exec.Steps} 步，{nodeSw.ElapsedMilliseconds}ms）");
             }
             catch (OperationCanceledException)
             {
                 nodeSw.Stop();
                 FinishNode(node, nodeSeq, WorkflowNodeStatus.Cancelled, "", 0,
                     nodeSw.ElapsedMilliseconds, "已取消", "cancelled");
-                Console.Error.WriteLine($"[Workflow] 节点取消 #{nodeSeq} {node.Id}");
+                Console.Error.WriteLine($"[工作流] 节点取消 #{nodeSeq} {node.Id}");
             }
             catch (Exception ex)
             {
                 nodeSw.Stop();
                 FinishNode(node, nodeSeq, WorkflowNodeStatus.Failed, "", 0,
                     nodeSw.ElapsedMilliseconds, ex.Message, "failed");
-                Console.Error.WriteLine($"[Workflow] 节点失败 #{nodeSeq} {node.Id}: {ex.Message}");
+                Console.Error.WriteLine($"[工作流] 节点失败 #{nodeSeq} {node.Id}: {ex.Message}");
             }
             finally
             {

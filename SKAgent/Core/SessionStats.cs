@@ -12,6 +12,9 @@ public sealed record ToolStat(string Name, int Calls, int Errors)
     public double ErrorRate => Calls == 0 ? 0 : (double)Errors / Calls;
 }
 
+/// <summary>一条提醒在跨会话范围内的命中次数。</summary>
+public sealed record NudgeStat(string Id, int Hits);
+
 /// <summary>一个会话的统计结果。</summary>
 public sealed record SessionStatsRow(
     string Id,
@@ -40,7 +43,8 @@ public sealed record StatsReport(
     DateTime? FirstActivity,
     DateTime? LastActivity,
     IReadOnlyList<ToolStat> TopTools,
-    IReadOnlyList<SessionStatsRow> SessionRows)
+    IReadOnlyList<SessionStatsRow> SessionRows,
+    IReadOnlyList<NudgeStat> NudgeHits)
 {
     /// <summary>工具调用失败率（0~1）。</summary>
     public double ToolErrorRate => ToolCalls == 0 ? 0 : (double)ToolErrors / ToolCalls;
@@ -85,6 +89,9 @@ public static class SessionStats
         public string FirstPrompt { get; set; } = "";
         public Dictionary<string, (int Calls, int Errors)> Tools { get; } = new(StringComparer.OrdinalIgnoreCase);
         public HashSet<string> ModifiedFiles { get; } = new(StringComparer.OrdinalIgnoreCase);
+
+        /// <summary>各提醒在本会话内的命中次数（来自 <c>role:"nudge"</c> 记录的逐轮增量）。</summary>
+        public Dictionary<string, int> Nudges { get; } = new(StringComparer.Ordinal);
 
         /// <summary>转成可展示的一行；没有任何有效记录时返回 null。</summary>
         public SessionStatsRow? ToRow() => Started == default
@@ -150,6 +157,9 @@ public static class SessionStats
                     case "tool_result":
                         ScanToolResult(scan, root);
                         break;
+                    case "nudge":
+                        ScanNudge(scan, root);
+                        break;
                     default:
                         // system / meta 不计数（meta 是压缩摘要，不是对话内容）
                         break;
@@ -206,6 +216,23 @@ public static class SessionStats
     }
 
     /// <summary>
+    /// 累加一条 <c>role:"nudge"</c> 记录（一轮一条，<c>hits</c> 是 id→本轮命中次数）。
+    /// 旧会话没有这类记录自然为 0；字段缺失/类型不对就跳过该条，不让脏记录拖垮统计。
+    /// </summary>
+    private static void ScanNudge(SessionScan scan, JsonElement root)
+    {
+        if (!root.TryGetProperty("hits", out var hits) || hits.ValueKind != JsonValueKind.Object)
+            return;
+        foreach (var prop in hits.EnumerateObject())
+        {
+            if (prop.Value.ValueKind != JsonValueKind.Number || !prop.Value.TryGetInt32(out var n) || n <= 0)
+                continue;
+            scan.Nudges.TryGetValue(prop.Name, out var prev);
+            scan.Nudges[prop.Name] = prev + n;
+        }
+    }
+
+    /// <summary>
     /// 跨会话汇总。
     /// </summary>
     /// <param name="scans">各会话扫描结果（可为 null 项，自动忽略）。</param>
@@ -230,6 +257,7 @@ public static class SessionStats
         var tools = new Dictionary<string, (int Calls, int Errors)>(StringComparer.OrdinalIgnoreCase);
         var activeDays = new HashSet<DateTime>();
         var modifiedFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var nudgeHits = new Dictionary<string, int>(StringComparer.Ordinal);
         int userMessages = 0, assistantMessages = 0, toolCalls = 0, toolErrors = 0;
         DateTime? first = null, last = null;
 
@@ -256,6 +284,11 @@ public static class SessionStats
                 tools.TryGetValue(name, out var prev);
                 tools[name] = (prev.Calls + counts.Calls, prev.Errors + counts.Errors);
             }
+            foreach (var (id, n) in scan.Nudges)
+            {
+                nudgeHits.TryGetValue(id, out var prev);
+                nudgeHits[id] = prev + n;
+            }
 
             for (var day = row.Started.Date; day <= row.LastActivity.Date; day = day.AddDays(1))
                 activeDays.Add(day);
@@ -277,8 +310,15 @@ public static class SessionStats
             .Take(sessionLimit)
             .ToList();
 
+        // 提醒命中按次数降序：只用来回答「这条提醒到底还起不起作用」，所以不设条数上限。
+        var nudgeStats = nudgeHits
+            .Select(kv => new NudgeStat(kv.Key, kv.Value))
+            .OrderByDescending(n => n.Hits)
+            .ThenBy(n => n.Id, StringComparer.Ordinal)
+            .ToList();
+
         return new StatsReport(rows.Count, userMessages, assistantMessages, toolCalls, toolErrors,
-            modifiedFiles.Count, activeDays.Count, first, last, topTools, sessionRows);
+            modifiedFiles.Count, activeDays.Count, first, last, topTools, sessionRows, nudgeStats);
     }
 
     /// <summary>终端报告（纯文本，无 ANSI）。<paramref name="days"/> 只影响标题里的范围说明。</summary>
@@ -288,39 +328,55 @@ public static class SessionStats
 
         var scope = days > 0 ? $"近 {days} 天" : "全部";
         var sb = new StringBuilder();
-        sb.AppendLine($"  会话统计（{scope}，共 {report.Sessions} 个会话）");
+        sb.AppendLine(CommandOutput.Section($"会话统计（{scope}，共 {report.Sessions} 个会话）"));
 
         if (report.Sessions == 0)
         {
-            sb.AppendLine("  （还没有可统计的会话记录）");
+            sb.AppendLine(CommandOutput.Hint("（还没有可统计的会话记录）"));
             return sb.ToString().TrimEnd();
         }
 
-        sb.AppendLine($"  消息      : 用户 {report.UserMessages} · 助手 {report.AssistantMessages}");
-        sb.AppendLine($"  工具调用  : {report.ToolCalls} 次" + (report.ToolCalls == 0
+        // 键值行统一 `  - 标签：值`：状态槽（`  `）之后自带条目符号，冒号用全角——
+        // 旧写法靠空格对齐（`消息      : `）在中文标签宽度变化时会整列错开。
+        sb.AppendLine(CommandOutput.Detail($"- 消息：用户 {report.UserMessages} · 助手 {report.AssistantMessages}"));
+        sb.AppendLine(CommandOutput.Detail($"- 工具调用：{report.ToolCalls} 次" + (report.ToolCalls == 0
             ? ""
-            : $"（失败 {report.ToolErrors}，失败率 {Percent(report.ToolErrorRate)}）"));
-        sb.AppendLine($"  改动文件  : {report.ModifiedFiles} 个");
-        sb.AppendLine($"  活跃天数  : {report.ActiveDays} 天" + (report.FirstActivity is { } f && report.LastActivity is { } l
+            : $"（失败 {report.ToolErrors}，失败率 {Percent(report.ToolErrorRate)}）")));
+        sb.AppendLine(CommandOutput.Detail($"- 改动文件：{report.ModifiedFiles} 个"));
+        sb.AppendLine(CommandOutput.Detail($"- 活跃天数：{report.ActiveDays} 天" + (report.FirstActivity is { } f && report.LastActivity is { } l
             ? $"（{f:yyyy-MM-dd} ~ {l:yyyy-MM-dd}）"
-            : ""));
+            : "")));
 
         if (report.TopTools.Count > 0)
         {
-            sb.AppendLine("  工具排行  :");
-            var width = report.TopTools.Max(t => t.Name.Length);
+            sb.AppendLine(CommandOutput.Head("工具排行"));
+            // 按显示宽度补齐：工具名可能含中文（外部工具用中文命名时），
+            // PadRight 按字符数补会让「中文名 2 列 vs ASCII 名 1 列」整列错开。
+            var width = report.TopTools.Max(t => ContextReport.DisplayWidth(t.Name));
             foreach (var t in report.TopTools)
             {
                 var err = t.Errors > 0 ? $"，失败 {t.Errors}" : "";
-                sb.AppendLine($"    {t.Name.PadRight(width)}  {t.Calls} 次{err}");
+                sb.AppendLine(CommandOutput.Detail(
+                    $"- {ContextReport.PadRightDisplay(t.Name, width)}  {t.Calls} 次{err}"));
             }
         }
 
-        sb.AppendLine("  最近会话  :");
+        // 提醒命中：只有真的响过才显示（旧会话/从没触发过的会话不占版面）。
+        // 这里是唯一能回答「某条提醒是不是还在起作用」的地方——id 与 /nudges 一一对应。
+        if (report.NudgeHits.Count > 0)
+        {
+            sb.AppendLine(CommandOutput.Head("提醒命中"));
+            var nudgeWidth = report.NudgeHits.Max(n => ContextReport.DisplayWidth(n.Id));
+            foreach (var n in report.NudgeHits)
+                sb.AppendLine(CommandOutput.Detail(
+                    $"- {ContextReport.PadRightDisplay(n.Id, nudgeWidth)}  {n.Hits} 次"));
+        }
+
+        sb.AppendLine(CommandOutput.Head("最近会话"));
         foreach (var r in report.SessionRows)
         {
             var prompt = r.FirstPrompt.Length > 0 ? "  " + r.FirstPrompt : "";
-            sb.AppendLine($"    {r.Id}  {r.UserMessages + r.AssistantMessages} 消息 · 工具 {r.ToolCalls} · {r.LastActivity:MM-dd HH:mm}{prompt}");
+            sb.AppendLine(CommandOutput.Detail($"- {r.Id}  {r.UserMessages + r.AssistantMessages} 消息 · 工具 {r.ToolCalls} · {r.LastActivity:MM-dd HH:mm}{prompt}"));
         }
 
         return sb.ToString().TrimEnd();
@@ -362,6 +418,16 @@ public static class SessionStats
             }
             writer.WriteEndArray();
 
+            writer.WriteStartArray("nudgeHits");
+            foreach (var n in report.NudgeHits)
+            {
+                writer.WriteStartObject();
+                writer.WriteString("id", n.Id);
+                writer.WriteNumber("hits", n.Hits);
+                writer.WriteEndObject();
+            }
+            writer.WriteEndArray();
+
             writer.WriteStartArray("sessions");
             foreach (var r in report.SessionRows)
             {
@@ -393,12 +459,7 @@ public static class SessionStats
     }
 
     /// <summary>工具名归一化：去掉 <c>Plugin.</c> 前缀（兼容历史记录里带插件名的写法）。</summary>
-    public static string NormalizeToolName(string? name)
-    {
-        var n = (name ?? "").Trim();
-        var dot = n.LastIndexOf('.');
-        return dot >= 0 && dot < n.Length - 1 ? n[(dot + 1)..] : n;
-    }
+    public static string NormalizeToolName(string? name) => ToolFailure.ToolName(name);
 
     private static string GetString(JsonElement element, string name)
         => element.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String

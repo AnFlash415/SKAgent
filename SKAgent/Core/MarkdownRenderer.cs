@@ -19,10 +19,11 @@ public static class MarkdownRenderer
 {
     /// <summary>整段渲染（非流式回复）。<paramref name="ansi"/> 为 false 时原样返回。</summary>
     /// <param name="maxWidth">表格最大显示宽度（0 = 不限制）；超出时压缩列宽并在单元格内截断。</param>
-    public static string Render(string? markdown, bool ansi, int maxWidth = 0)
+    /// <param name="gutter">是否在最左侧留出 2 列状态槽（交互终端正文用，见 <see cref="MarkdownStreamRenderer"/>）。</param>
+    public static string Render(string? markdown, bool ansi, int maxWidth = 0, bool gutter = false)
     {
         if (string.IsNullOrEmpty(markdown) || !ansi) return markdown ?? "";
-        var renderer = new MarkdownStreamRenderer(ansi: true, maxWidth);
+        var renderer = new MarkdownStreamRenderer(ansi: true, maxWidth, gutter);
         var sb = new StringBuilder(markdown.Length + 64);
         sb.Append(renderer.Write(markdown));
         sb.Append(renderer.Flush());
@@ -39,9 +40,57 @@ public sealed class MarkdownStreamRenderer
     /// <summary>表格列的最小宽度（内容被截断成 "..." 时刚好放下）。</summary>
     private const int MinColumnWidth = 3;
 
+    /// <summary>
+    /// 左侧状态槽：每行正文都从第 2 列起排，与工具行的 <c>&gt; </c>/<c>+ </c>/<c>x </c> 对齐，
+    /// 整屏只有一个文字左边界；首行放一个标记表示「这是 assistant 说的话」。
+    ///
+    /// 标记只用 ASCII：<c>●</c>/<c>⏺</c> 属于 East-Asian Ambiguous，中文终端会按双列渲染
+    /// （与 CLAUDE.md 里禁 U+00B7 的同一个坑），那样正文就比工具行的内容右移一列，对齐反而更乱。
+    /// </summary>
+    private const string GutterMark = "* ";
+
+    /// <summary>状态槽的显示宽度（<see cref="GutterMark"/> 是纯 ASCII，长度即宽度）。</summary>
+    private const int GutterWidth = 2;
+
+    /// <summary>
+    /// 无序列表的项目符号。用 ASCII <c>-</c> 而不是 <c>•</c>：U+2022 是 East-Asian Ambiguous，
+    /// 中文终端会按双列渲染，悬挂缩进就会差一列（与 <see cref="GutterMark"/> 同一个坑）；
+    /// 顺带与 Claude Code 的列表写法一致。
+    /// </summary>
+    private const string Bullet = "- ";
+
+    /// <summary>
+    /// 半行预输出的最小字符数：一两个字的碎片先攒着，不必每个 SSE 分片都抢一次屏。
+    /// </summary>
+    private const int PartialStreamMinChars = 2;
+
     private readonly StringBuilder _line = new(256);
+    // Write/Flush/FlushPendingLine 每次调用都会用到的临时缓冲：实例级复用，免掉每个 SSE 分片两次分配
+    private readonly StringBuilder _outBuf = new(256);
+    private readonly StringBuilder _bodyBuf = new(256);
     private readonly bool _ansi;
     private readonly int _maxWidth;
+    private readonly string? _gutter;
+
+    /// <summary>
+    /// 是否允许「半行预输出」：模型还没写出换行时，先把已经能确定是普通段落的部分打到终端上。
+    /// 只给实时流式开（<see cref="MarkdownStreamRenderer(bool, int, bool, bool)"/> 的第 4 个参数）；
+    /// 一次性渲染（<see cref="MarkdownRenderer.Render"/>）必须整行拿到才排版，否则折行与块级判定都会错。
+    /// </summary>
+    private readonly bool _streamPartial;
+
+    /// <summary>
+    /// 当前行已经输出到终端的字符数（0 = 整行还没输出）。行内标记在本项目里是「成对才渲染」，
+    /// 一旦把半行打出去就不能回头重排，所以只能对**确定是普通段落**的行开启。
+    /// </summary>
+    private int _lineShown;
+
+    /// <summary>当前物理行已占的显示列（不含状态槽的两列），半行自动折行时用来判断断点。</summary>
+    private int _partialCol;
+
+    /// <summary>当前物理行是否已经补过状态槽（半行输出绕开了 <see cref="AppendGutterBlock"/>）。</summary>
+    private bool _partialNeedsSlot = true;
+
     /// <summary>表格缓冲：首行候选表头 → 分隔行确认 → 后续数据行，见 <see cref="RenderLine"/>。</summary>
     private readonly List<string> _table = new();
 
@@ -49,34 +98,85 @@ public sealed class MarkdownStreamRenderer
     private string _fenceLang = "";
     private bool _tableActive;
 
-    public MarkdownStreamRenderer(bool ansi, int maxWidth = 0)
+    /// <summary>本段正文的首行是否已用掉标记（之后一律补空格，保持左边界）。</summary>
+    private bool _gutterMarked;
+
+    /// <param name="gutter">
+    /// 是否在最左侧留出状态槽并把正文缩进到第 2 列。只给交互终端正文用：
+    /// 管道/CI 与 E2E 断言要保持原样输出（默认 false）。
+    /// </param>
+    /// <param name="streamPartial">
+    /// 半行是否可以先输出（见 <see cref="Write"/> 末尾的 `_streamPartial` 分支）。只给实时流式开：
+    /// 模型在调用工具前往往只说一句话、没有换行，整行要等到流结束才可见，
+    /// 而「思考完成」行早已打出去——中间就是一段几百毫秒到一秒多的空白（用户反馈「思考完会停顿一下」）。
+    /// 一次性渲染与 E2E 断言保持 false，输出仍逐字等于旧行为。
+    /// </param>
+    public MarkdownStreamRenderer(bool ansi, int maxWidth = 0, bool gutter = false, bool streamPartial = false)
     {
         _ansi = ansi;
         _maxWidth = maxWidth;
+        _gutter = gutter ? GutterMark : null;
+        _streamPartial = streamPartial && ansi;
+        // 状态槽占掉的列要从可用宽度里扣掉，否则宽表格会溢出窗口一行折成两行
+        if (_gutter is not null && _maxWidth > 0)
+            _maxWidth = Math.Max(MinColumnWidth * 2, _maxWidth - GutterWidth);
     }
 
     /// <summary>是否启用渲染（关闭时 Write/Flush 原样透传）。</summary>
     public bool Enabled => _ansi;
+
+    /// <summary>
+    /// 是否还有没打出去的正文（半行或已缓冲的表格）。半行预输出会边写边吐，
+    /// 但表格必须整表缓冲，因此「当前没有输出」不等于是「没有内容」——诊断与用例据此区分两者。
+    /// </summary>
+    public bool HasPendingText => _line.Length > 0 || _table.Count > 0 || _tableActive;
 
     public string Write(string? delta)
     {
         if (string.IsNullOrEmpty(delta)) return "";
         if (!_ansi) return delta;   // 重定向：不改变内容
 
-        var sb = new StringBuilder(delta.Length + 16);
+        var sb = _outBuf;
+        sb.Clear();
+        if (sb.Capacity < delta.Length + 16) sb.EnsureCapacity(delta.Length + 16);
+        var body = _bodyBuf;
+        body.Clear();
         foreach (var ch in delta)
         {
             if (ch == '\n')
             {
-                // 表格行只入缓冲、暂不输出（列宽要等整表收完），因此返回 false 时不补换行
-                if (RenderLine(TrimCr(_line), sb)) sb.Append('\n');
-                _line.Clear();
+                body.Clear();
+                if (_lineShown > 0)
+                {
+                    // 这一行已经半行输出过：只补剩余部分（渲染规则与整行一致），不再整行重画
+                    AppendPartialRemainder(sb, TrimCr(_line));
+                    sb.Append('\n');
+                    EndPartialLine();
+                }
+                else
+                {
+                    // 表格行只入缓冲、暂不输出（列宽要等整表收完），因此返回 false 时不补换行
+                    if (RenderLine(TrimCr(_line), body))
+                    {
+                        AppendGutterBlock(sb, body.ToString());
+                        sb.Append('\n');
+                    }
+                    _line.Clear();
+                }
             }
             else
             {
                 _line.Append(ch);
             }
         }
+
+        // 模型还没写到换行：一句话说完了就先把这句打到屏幕上。
+        // 旁白通常就是一句不带换行的话，憋到流结束才显示，用户看到的就是「思考完成后停顿一下」。
+        //
+        // **只在句末标点处触发**：分片到达的中间态可能后面还要接表格的竖线、行内标记的成对符号，
+        // 打出去就收不回来；而「句末」是一个不依赖后文的自然边界，表格行也不会以句末标点收尾。
+        if (_streamPartial && _line.Length > _lineShown && EndsSentence(_line))
+            AppendPartialPrefix(sb);
         return sb.ToString();
     }
 
@@ -84,20 +184,275 @@ public sealed class MarkdownStreamRenderer
     public string Flush()
     {
         if (!_ansi) return "";
-        var sb = new StringBuilder(64);
-        if (_line.Length > 0)
+        var sb = _outBuf;
+        sb.Clear();
+        var body = _bodyBuf;
+        body.Clear();
+        if (_lineShown > 0)
         {
-            RenderLine(TrimCr(_line), sb);
+            AppendPartialRemainder(sb, TrimCr(_line));
+            EndPartialLine();
+        }
+        else if (_line.Length > 0)
+        {
+            RenderLine(TrimCr(_line), body);
             _line.Clear();
         }
         if (_table.Count > 0)
-            EmitTable(sb);
+            EmitTable(body);
         if (_inFence)
         {
             _inFence = false;
-            sb.Append(Ansi.Dim).Append("  └──────────").Append(Ansi.Reset);
+            body.Append(Ansi.Dim).Append("  └──────────").Append(Ansi.Reset);
         }
+        AppendGutterBlock(sb, body.ToString());
         return sb.ToString();
+    }
+
+    // ------------------------------------------------------------------
+    // 半行预输出（只有实时流式开，见 _streamPartial）
+    // ------------------------------------------------------------------
+
+    /// <summary>
+    /// 当前行能否先输出半行。只认**确定是普通段落、且不含任何行内标记**的行：
+    /// 标题 / 列表 / 引用 / 分隔线 / 围栏 / 表格的位置与配色要看整行，行内标记（<c>`code`</c>、
+    /// <c>**粗体**</c>、链接）也要成对才渲染，而半行打出去后无法回头重排，宁可不抢这一点。
+    /// <para>
+    /// 真正兜住「停顿」的是工具调用开始时的 <see cref="FlushPendingLine"/>——
+    /// 那时正文已经写完，边界是确定的；这里只是让慢速流式时首句能更早出现。
+    /// </para>
+    /// </summary>
+    private bool IsPlainProse(string line)
+    {
+        if (!_streamPartial || _inFence || _table.Count > 0 || _tableActive) return false;
+        if (line.Contains('\r')) return false;   // 行尾的 \r 等整行收尾时再裁
+        // 制表符的显示宽度由终端决定（通常跳到下一个 8 列制表位），半行折行按列算会与整行排版对不上
+        if (line.Contains('\t')) return false;
+        var trimmed = line.TrimStart();
+        if (trimmed.Length == 0) return false;
+        if (trimmed[0] is '#' or '>' or '-' or '+' or '*' or '_' or '`' or '~' or '|') return false;
+        if (char.IsAsciiDigit(trimmed[0])) return false;
+        foreach (var ch in line)
+            if (ch is '`' or '*' or '[' or '|') return false;
+        return true;
+    }
+
+    /// <summary>
+    /// 正文到此为止（模型开始发工具调用 / 流结束）：把还压着的半行打出去并**结束这一行**。
+    /// 返回的文本以 <c>\n</c> 结尾；没有待输出内容时返回空串。
+    /// <para>
+    /// 为什么需要在工具调用开始时调用：旁白是一句不带换行的话，压到流结束才可见，
+    /// 而工具调用的参数 JSON 是在正文之后继续流式下发的（实测 0.6–1.5 秒），
+    /// 那一段就是用户感知到的「思考完成后停顿一下」。同时这里补上换行——
+    /// 否则紧随其后的 <c>o 读取文件 …</c> 会接在旁白同一行上。
+    /// </para>
+    /// </summary>
+    public string FlushPendingLine()
+    {
+        if (!_ansi || _line.Length == 0) return "";
+        var sb = _outBuf;
+        sb.Clear();
+
+        if (_lineShown > 0)
+        {
+            // 前缀已经打出去了：只能补完剩下的部分
+            AppendPartialRemainder(sb, TrimCr(_line));
+            sb.Append('\n');
+            EndPartialLine();
+            return sb.ToString();
+        }
+
+        // 整行还在缓冲里：按整行的规则渲染（行内标记、列表、引用都能用上），
+        // 与 Flush 对最后一行的处理逐字一致——正文此刻已经写完，边界是确定的。
+        var body = _bodyBuf;
+        body.Clear();
+        var rendered = RenderLine(TrimCr(_line), body);
+        _line.Clear();
+        if (!rendered) return "";   // 进了表格缓冲：表格要等所有行到齐，交给 Flush
+        AppendGutterBlock(sb, body.ToString());
+        sb.Append('\n');
+        return sb.ToString();
+    }
+
+    /// <summary>
+    /// 行内是否已经写到句末标点（中文 `。！？`、英文 `.?!`；`:` 不算，
+    /// 「先看这几个文件：」后面跟的是清单正文，不是可以独立收尾的句子）。
+    /// 「已经说完一句」是半行输出的安全边界——再往后可能是表格竖线或成对的行内标记。
+    /// </summary>
+    private static bool EndsSentence(StringBuilder line)
+    {
+        var len = line.Length;
+        if (len == 0) return false;
+        var last = line[len - 1];
+        if (last is '。' or '！' or '？') return true;
+        if (last is '.' or '!' or '?')
+            return len < 2 || char.IsWhiteSpace(line[len - 2]) == false;
+        return false;
+    }
+
+    /// <summary>把 <see cref="_line"/> 里还没输出的部分先打出去。</summary>
+    private void AppendPartialPrefix(StringBuilder output)
+    {
+        // 行首的碎字先攒一下：SSE 分片常常只有一两个字，逐个抢屏没有意义
+        if (_lineShown == 0 && _line.Length < PartialStreamMinChars) return;
+
+        var line = _line.ToString();
+        if (!IsPlainProse(line)) return;
+
+        // 首行从第一个非空白字符起：行首空白由状态槽 + 悬挂缩进统一补，否则缩进会被算两遍。
+        // 没有状态槽（gutter=false）时原文的缩进就在字符串里，从 0 起原样输出。
+        var start = _lineShown;
+        if (start == 0 && _gutter is not null) start = line.Length - line.TrimStart().Length;
+        EmitRun(output, line, start, line.Length, _gutter is null ? 0 : IndentWidth(line));
+        _lineShown = line.Length;
+    }
+
+    /// <summary>
+    /// 补完半行输出的剩余部分。前缀已按原样打出去，这里只渲染**后半段**：
+    /// 行内标记不会跨过已输出前缀（前缀里根本不含标记字符），所以后半段单独渲染的结果与整行一致。
+    /// </summary>
+    private void AppendPartialRemainder(StringBuilder output, string line)
+    {
+        var from = Math.Min(_lineShown, line.Length);
+        if (from >= line.Length) return;
+        var tail = Inline(line[from..]);
+        EmitRun(output, tail, 0, tail.Length, _gutter is null ? 0 : IndentWidth(line));
+    }
+
+    /// <summary>一个逻辑行结束时复位半行状态（下一行重新领状态槽）。</summary>
+    private void EndPartialLine()
+    {
+        _lineShown = 0;
+        _partialCol = 0;
+        _partialNeedsSlot = true;
+        _line.Clear();
+    }
+
+    /// <summary>行首空白的显示宽度（悬挂缩进量），与 <see cref="AppendWrapped"/> 同一口径。</summary>
+    private static int IndentWidth(string line)
+    {
+        var trimmed = line.TrimStart();
+        return trimmed.Length == line.Length ? 0 : TerminalUi.DisplayWidth(line[..(line.Length - trimmed.Length)]);
+    }
+
+    /// <summary>
+    /// 逐词输出并按显示宽度折行：续行补状态槽与悬挂缩进，ANSI 序列整段搬运、不占列。
+    ///
+    /// 先量一个「词」（到空格为止，空格随词带走；CJK 段落通常整段没有空格，那就是一个大词），
+    /// 放不下才换行——只看当前字符会做出「行尾只剩半个英文单词」的折行，与
+    /// <see cref="AppendWrapped"/> 的整行排版对不上。词本身超过一整行时按字符硬断。
+    /// </summary>
+    private void EmitRun(StringBuilder output, string text, int from, int to, int hang)
+    {
+        if (from >= to) return;   // 没有内容就不领状态槽，否则会凭空多出两列空白
+        var budget = _maxWidth > 0 ? _maxWidth : int.MaxValue;
+        var i = from;
+        StartPartialLine(output, hang);
+
+        while (i < to)
+        {
+            // ① 量词：ANSI 序列整段跳过、不占列
+            var wordEnd = i;
+            var width = 0;
+            while (wordEnd < to)
+            {
+                var ch = text[wordEnd];
+                if (ch == '\x1b')
+                {
+                    wordEnd = AnsiSequenceEnd(text, wordEnd) + 1;
+                    continue;
+                }
+                width += TerminalUi.IsWide(ch) ? 2 : 1;
+                wordEnd++;
+                if (ch == ' ') break;
+            }
+            if (wordEnd <= i) break;   // 兜底：不会发生，但绝不能让循环卡住
+
+            // ② 放不下就换行（行首不换，缩进已经占满一行时也不换）
+            if (_partialCol > hang && _partialCol + width > budget)
+                StartPartialLine(output, hang, newline: true);
+
+            // ③ 逐字符写出；词超出一整行时硬断
+            for (var k = i; k < wordEnd;)
+            {
+                var ch = text[k];
+                if (ch == '\x1b')
+                {
+                    var end = AnsiSequenceEnd(text, k) + 1;
+                    output.Append(text, k, end - k);
+                    k = end;
+                    continue;
+                }
+
+                var step = char.IsHighSurrogate(ch) && k + 1 < wordEnd && char.IsLowSurrogate(text[k + 1]) ? 2 : 1;
+                var w = 0;
+                for (var q = 0; q < step; q++) w += TerminalUi.IsWide(text[k + q]) ? 2 : 1;
+
+                if (_partialCol + w > budget && _partialCol > hang)
+                    StartPartialLine(output, hang, newline: true);
+
+                output.Append(text, k, step);
+                _partialCol += w;
+                k += step;
+            }
+            i = wordEnd;
+        }
+    }
+
+    /// <summary>开始一个物理行：按需先换行，再补状态槽与悬挂缩进。</summary>
+    private void StartPartialLine(StringBuilder output, int hang, bool newline = false)
+    {
+        if (newline)
+        {
+            output.Append('\n');
+            _partialCol = 0;
+            _partialNeedsSlot = true;
+        }
+        if (!_partialNeedsSlot) return;
+        AppendGutterSlot(output);
+        if (hang > 0)
+        {
+            output.Append(' ', hang);
+            _partialCol = hang;
+        }
+        _partialNeedsSlot = false;
+    }
+
+    /// <summary>
+    /// 把一段渲染结果按状态槽缩进后追加（逐行补槽）。空文本原样返回——空行只留一个换行，
+    /// 不留两格尾随空格（有些编辑器会把它显示成脏行）。
+    /// </summary>
+    private void AppendGutterBlock(StringBuilder output, string body)
+    {
+        if (body.Length == 0) return;
+        if (_gutter is null)
+        {
+            output.Append(body);
+            return;
+        }
+
+        var start = 0;
+        while (start < body.Length)
+        {
+            var nl = body.IndexOf('\n', start);
+            var end = nl < 0 ? body.Length : nl;
+            if (end > start)
+            {
+                AppendGutterSlot(output);
+                output.Append(body, start, end - start);
+            }
+            if (nl < 0) break;
+            output.Append('\n');
+            start = nl + 1;
+        }
+    }
+
+    /// <summary>本段的首行放标记，其后各行的槽位只留空格，正文始终对齐在同一列。</summary>
+    private void AppendGutterSlot(StringBuilder output)
+    {
+        if (_gutter is null) return;   // 不留状态槽（管道/一次性渲染）：半行输出也不能凭空多缩进两列
+        if (_gutterMarked) output.Append(' ', GutterWidth);
+        else { _gutterMarked = true; output.Append(GutterMark); }
     }
 
     private static string TrimCr(StringBuilder sb)
@@ -454,6 +809,7 @@ public sealed class MarkdownStreamRenderer
                 output.Append(Ansi.Dim).Append("  └──────────").Append(Ansi.Reset);
                 return;
             }
+            // 代码行不折行：折了以后复制粘贴会多出换行，交给终端自己硬折
             output.Append(Ansi.Dim).Append("  │").Append(Ansi.Reset).Append(' ');
             output.Append(CodeHighlighter.Highlight(line, _fenceLang));
             return;
@@ -476,7 +832,8 @@ public sealed class MarkdownStreamRenderer
         // ---------------- 分隔线 ----------------
         if (IsHorizontalRule(trimmed))
         {
-            output.Append(Ansi.Dim).Append(new string('─', 46)).Append(Ansi.Reset);
+            var ruleWidth = _maxWidth > 0 ? Math.Clamp(_maxWidth, 8, 46) : 46;
+            output.Append(Ansi.Dim).Append(new string('─', ruleWidth)).Append(Ansi.Reset);
             return;
         }
 
@@ -486,10 +843,12 @@ public sealed class MarkdownStreamRenderer
         if (hashes > 0 && hashes < trimmed.Length && trimmed[hashes] == ' ')
         {
             var text = trimmed[(hashes + 1)..].TrimEnd('#', ' ');
-            output.Append(Ansi.Bold).Append(hashes <= 2 ? Ansi.BrightCyan : Ansi.BrightMagenta)
-                .Append(hashes == 1 ? "▌ " : "")
-                .Append(Inline(text))
-                .Append(Ansi.Reset);
+            // 不再加 `▌ ` 之类的标记：U+258C 也是 East-Asian Ambiguous，中文终端按双列渲染，
+            // 标题行的悬挂缩进会差一列；粗体 + 亮色本身已经足够区分层级。
+            var head = new StringBuilder()
+                .Append(Ansi.Bold).Append(hashes <= 2 ? Ansi.BrightCyan : Ansi.BrightMagenta)
+                .Append(Inline(text)).Append(Ansi.Reset);
+            AppendWrapped(output, head.ToString(), hangWidth: 0);
             return;
         }
 
@@ -498,16 +857,21 @@ public sealed class MarkdownStreamRenderer
         if (trimmed.StartsWith('>'))
         {
             var text = trimmed[1..].TrimStart();
-            output.Append(indent).Append(Ansi.Dim).Append("│ ").Append(Ansi.Reset)
+            var body = new StringBuilder()
+                .Append(indent).Append(Ansi.Dim).Append("│ ").Append(Ansi.Reset)
                 .Append(Ansi.Gray).Append(Inline(text)).Append(Ansi.Reset);
+            AppendWrapped(output, body.ToString(), TerminalUi.DisplayWidth(indent) + 2);
             return;
         }
 
         // ---------------- 无序列表 ----------------
         if (trimmed.Length >= 2 && (trimmed[0] == '-' || trimmed[0] == '*' || trimmed[0] == '+') && trimmed[1] == ' ')
         {
-            output.Append(indent).Append(Ansi.BrightCyan).Append("• ").Append(Ansi.Reset)
+            var body = new StringBuilder()
+                .Append(indent).Append(Ansi.Gray).Append(Bullet).Append(Ansi.Reset)
                 .Append(Inline(trimmed[2..]));
+            // 悬挂缩进：折行后对齐到项目符号之后的正文列，而不是掉回第 0 列
+            AppendWrapped(output, body.ToString(), TerminalUi.DisplayWidth(indent) + Bullet.Length);
             return;
         }
 
@@ -517,13 +881,162 @@ public sealed class MarkdownStreamRenderer
         if (digits > 0 && digits + 1 < trimmed.Length && (trimmed[digits] == '.' || trimmed[digits] == ')')
             && trimmed[digits + 1] == ' ')
         {
-            output.Append(indent).Append(Ansi.BrightCyan).Append(trimmed[..(digits + 1)]).Append(' ').Append(Ansi.Reset)
+            var marker = trimmed[..(digits + 1)] + " ";
+            var body = new StringBuilder()
+                .Append(indent).Append(Ansi.Gray).Append(marker).Append(Ansi.Reset)
                 .Append(Inline(trimmed[(digits + 2)..]));
+            AppendWrapped(output, body.ToString(), TerminalUi.DisplayWidth(indent) + marker.Length);
             return;
         }
 
         // ---------------- 普通段落 ----------------
-        output.Append(indent).Append(Inline(line[indent.Length..]));
+        AppendWrapped(output, indent + Inline(line[indent.Length..]), TerminalUi.DisplayWidth(indent));
+    }
+
+    /// <summary>
+    /// 追加一行渲染结果；超过 <see cref="_maxWidth"/> 时按显示宽度折行，续行缩进
+    /// <paramref name="hangWidth"/> 列（悬挂缩进）。
+    ///
+    /// 此前完全不折行，长行交给终端硬折——续行会掉回第 0 列，列表项的第二行看起来像新的一条，
+    /// 中文正文也因为 CJK 双列宽度在折行点上参差不齐（用户截图里的 Claude Code 是折行后仍与
+    /// 项目符号后的正文对齐）。
+    /// </summary>
+    private void AppendWrapped(StringBuilder output, string rendered, int hangWidth)
+    {
+        if (_maxWidth <= 0 || VisibleWidth(rendered) <= _maxWidth)
+        {
+            output.Append(rendered);
+            return;
+        }
+        var restWidth = Math.Max(8, _maxWidth - hangWidth);
+        var lines = WrapAnsi(rendered, _maxWidth, restWidth, new string(' ', Math.Max(0, hangWidth)));
+        output.Append(string.Join('\n', lines));
+    }
+
+    /// <summary>
+    /// 按显示宽度折行**已渲染**（含 ANSI）的一行，续行前缀为 <paramref name="restIndent"/>。
+    /// 折行点在空格处（保住英文单词），没有空格可断时按字符硬断；不切开代理对与转义序列，
+    /// 续行开头会重新应用折行点的 SGR 状态，颜色不会串到下一行。
+    /// </summary>
+    internal static List<string> WrapAnsi(string text, int firstWidth, int restWidth, string restIndent)
+    {
+        var result = new List<string>();
+        if (string.IsNullOrEmpty(text)) return result;
+        if (firstWidth <= 0) { result.Add(text); return result; }
+
+        // ① 扫一遍：记下每个可见字符在原文里的下标，以及它前面生效的 SGR 状态。
+        //    状态只在真的出现转义序列时才重新落成字符串，长段落不会逐字符分配。
+        var plain = new StringBuilder(text.Length);
+        var ansiAt = new List<int>(text.Length + 1);
+        var stateAt = new List<string>(text.Length + 1);
+        var active = new StringBuilder();
+        var currentState = "";
+        var stateDirty = false;
+        for (var i = 0; i < text.Length;)
+        {
+            if (text[i] == '\x1b')
+            {
+                var end = AnsiSequenceEnd(text, i);
+                if (end > i && text[end] == 'm')
+                {
+                    if (end - i == 3 && text[i + 1] == '[' && text[i + 2] == '0') active.Clear();
+                    else active.Append(text, i, end - i + 1);
+                    stateDirty = true;
+                }
+                i = end + 1;
+                continue;
+            }
+            if (stateDirty)
+            {
+                currentState = active.ToString();
+                stateDirty = false;
+            }
+            var step = char.IsHighSurrogate(text[i]) && i + 1 < text.Length ? 2 : 1;
+            ansiAt.Add(i);
+            stateAt.Add(currentState);
+            plain.Append(text, i, step);
+            i += step;
+        }
+        ansiAt.Add(text.Length);
+        stateAt.Add(stateDirty ? active.ToString() : currentState);
+
+        // ② 在纯文本上算折行区间
+        var ranges = WrapRanges(plain.ToString(), firstWidth, restWidth);
+
+        // ③ 按区间切原文，续行补缩进并恢复颜色状态
+        for (var r = 0; r < ranges.Count; r++)
+        {
+            var (from, to) = ranges[r];
+            var fromAnsi = ansiAt[from];
+            var toAnsi = ansiAt[to];
+            var sb = new StringBuilder(toAnsi - fromAnsi + 16);
+            if (r > 0) sb.Append(restIndent);
+            sb.Append(stateAt[from]);
+            sb.Append(text, fromAnsi, toAnsi - fromAnsi);
+            if (stateAt[to].Length > 0 || text.AsSpan(fromAnsi, toAnsi - fromAnsi).Contains('\x1b'))
+                sb.Append(Ansi.Reset);
+            result.Add(sb.ToString());
+        }
+        return result;
+    }
+
+    /// <summary>
+    /// 折行点前至少要有的显示宽度：`│ 正文…`、`- 正文…` 这类行的第一个空格就在前缀后面，
+    /// 若照它断行，第一行只剩一个 `│` 或 `-`，反而比硬断更难看（实测：引用行首行成了孤零零的竖线）。
+    /// </summary>
+    private const int MinWrapPrefix = 8;
+
+    /// <summary>纯文本折行区间：优先在空格处断（保住英文单词），没有空格可断时按显示宽度硬断。</summary>
+    private static List<(int Start, int End)> WrapRanges(string s, int firstWidth, int restWidth)
+    {
+        var ranges = new List<(int, int)>();
+        if (s.Length == 0) { ranges.Add((0, 0)); return ranges; }
+
+        var start = 0;
+        var lastSpace = -1;
+        var widthAtSpace = 0;
+        var used = 0;
+        var budget = firstWidth;
+        var i = 0;
+        while (i < s.Length)
+        {
+            var ch = s[i];
+            var step = char.IsHighSurrogate(ch) && i + 1 < s.Length ? 2 : 1;
+            var w = 0;
+            for (var k = 0; k < step; k++)
+                w += TerminalUi.IsWide(s[i + k]) ? 2 : 1;
+
+            if (used + w > budget && i > start)
+            {
+                // 空格断行只在「断完基本还能占满一行」时才用：中文段落里的空格往往在行中间，
+                // 照它断会把整行砍掉三分之一（实测 56 列的列表项断在 38 列）；
+                // 空格太靠前（`│ `、`- ` 后面那个）同理，硬断反而更整齐。
+                var end = lastSpace > start
+                          && widthAtSpace >= MinWrapPrefix
+                          && budget - widthAtSpace <= Math.Max(4, budget / 4)
+                    ? lastSpace
+                    : i;
+                ranges.Add((start, end));
+                start = end;
+                while (start < s.Length && s[start] == ' ') start++;
+                i = start;
+                used = 0;
+                lastSpace = -1;
+                widthAtSpace = 0;
+                budget = restWidth;
+                continue;
+            }
+
+            if (ch == ' ')
+            {
+                lastSpace = i;
+                widthAtSpace = used;
+            }
+            used += w;
+            i += step;
+        }
+        if (start < s.Length) ranges.Add((start, s.Length));
+        return ranges;
     }
 
     private static bool IsHorizontalRule(string s)

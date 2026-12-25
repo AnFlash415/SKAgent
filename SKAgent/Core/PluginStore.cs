@@ -1,6 +1,7 @@
 using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using SKAgent.Plugins;
 
 namespace SKAgent.Core;
@@ -84,17 +85,16 @@ public static class PluginStore
             var directory = Path.GetDirectoryName(storePath);
             if (!string.IsNullOrEmpty(directory)) Directory.CreateDirectory(directory);
 
-            var payload = new
-            {
-                version = CurrentVersion,
-                plugins = (entries ?? []).Select(e => new { path = e.Path, enabled = e.Enabled }).ToList(),
-            };
-            var json = JsonSerializer.Serialize(payload, new JsonSerializerOptions
+            var plugins = new JsonArray();
+            foreach (var e in entries ?? [])
+                plugins.Add((JsonNode)new JsonObject { ["path"] = e.Path, ["enabled"] = e.Enabled });
+            var payload = new JsonObject { ["version"] = CurrentVersion, ["plugins"] = plugins };
+            var json = payload.ToJsonString(new JsonSerializerOptions
             {
                 WriteIndented = true,
                 Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
             });
-            File.WriteAllText(storePath, json, new UTF8Encoding(false));
+            AtomicFile.WriteAllText(storePath, json, new UTF8Encoding(false));
             return true;
         }
         catch (Exception ex)

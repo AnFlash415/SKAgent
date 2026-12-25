@@ -127,6 +127,12 @@ public sealed class CliOptions
     /// </summary>
     public bool Verbose { get; init; }
 
+    /// <summary>
+    /// 诊断日志同时落盘的文件路径（<c>--log-file &lt;路径&gt;</c>）。
+    /// 相对路径以进程当前目录为基准，父目录不存在会自动创建；null = 只写 stderr。
+    /// </summary>
+    public string? LogFile { get; init; }
+
     /// <summary>启动时就扩展的可访问目录（<c>--add-dir</c>，可重复）。</summary>
     public string[]? AddDirs { get; init; }
 
@@ -218,6 +224,7 @@ public sealed class CliOptions
         SettingsLayers.SettingSources? settingSources = null;
         var debugCategories = DebugLog.Category.None;
         var verbose = false;
+        string? logFile = null;
         PermissionMode? permission = null;
         string? resume = null;
         var continueLatest = false;
@@ -330,6 +337,18 @@ public sealed class CliOptions
                 case "--verbose":
                     verbose = true;
                     break;
+
+                case "--log-file":
+                {
+                    var value = (inline ?? TakeValue(args, ref i))?.Trim();
+                    if (string.IsNullOrWhiteSpace(value))
+                    {
+                        error ??= "--log-file 缺少取值（日志文件路径）";
+                        break;
+                    }
+                    logFile = value;
+                    break;
+                }
 
                 case "--max-turns":
                 {
@@ -683,6 +702,7 @@ public sealed class CliOptions
             SettingSources = settingSources,
             DebugCategories = debugCategories,
             Verbose = verbose,
+            LogFile = logFile,
             AddDirs = addDirs is { Count: > 0 } ? [.. addDirs] : null,
             McpConfigFiles = mcpConfigs is { Count: > 0 } ? [.. mcpConfigs] : null,
             StrictMcpConfig = strictMcp,
@@ -860,15 +880,15 @@ public sealed class CliOptions
     public static string Usage() =>
         """
         用法:
-          SKAgent                                  交互模式（底部输入栏）
+          SKAgent                                    交互模式（底部输入栏）
           SKAgent -p "<任务>" [选项]                 无界面模式：执行一次，结果写 stdout 后退出
 
         选项:
-          -p, --print <任务>         单次执行一条指令（不进入交互输入栏）
-          -c, --continue             续接最近一次会话（与 --resume 互斥）
-              --fork-session         派生会话：复制续聊源记录到新会话再继续，原会话不变
+          -p, --print <任务>          单次执行一条指令（不进入交互输入栏）
+          -c, --continue              续接最近一次会话（与 --resume 互斥）
+              --fork-session          派生会话：复制续聊源记录到新会话再继续，原会话不变
               --no-session-persistence
-                                     不落盘会话（仅 -p）：本次运行不写 Sessions，无法 --resume
+                                      不落盘会话（仅 -p）：本次运行不写 Sessions，无法 --resume
               --output-format <格式>  text（默认，纯文本）| json（结构化结果）| stream-json（NDJSON 事件流）
               --input-format <格式>   text（默认，一条任务描述）| stream-json（从 stdin 逐行读用户消息，仅 -p，
                                       需配合 --output-format stream-json）
@@ -890,9 +910,10 @@ public sealed class CliOptions
               --settings <文件>       额外叠加一层设置文件（优先级高于 .claude 设置，低于其它选项）
               --setting-sources <列表>
                                       启用哪些设置层：user,project,local（默认 project,local；留空=全关）
-              --debug [类别]           诊断日志（写 stderr）：all|tool|gateway|context|hook|mcp|settings|session
+              --debug [类别]          诊断日志（写 stderr）：all|tool|gateway|context|hook|mcp|settings|session
                                       不带值 = 全开；也可 --debug=tool,gateway
               --verbose               输出明细（完整参数与结果预览）；单独使用 = 打开全部诊断
+              --log-file <路径>       诊断日志同时追加写入该文件（父目录自动创建；用于事后排查）
               --add-dir <目录>        启动即扩展文件工具的可访问目录（可重复；仅本次运行）
               --mcp-config <文件|JSON>
                                       额外 MCP 配置（可重复；后出现的同名服务器优先）
@@ -929,7 +950,7 @@ public sealed class CliOptions
         JsonNode? structuredOutput = null,
         bool indented = true)
     {
-        var payload = new Dictionary<string, object?>
+        var payload = new JsonObject
         {
             ["type"] = "result",
             ["subtype"] = isError ? "error" : "success",
@@ -937,7 +958,7 @@ public sealed class CliOptions
             ["result"] = isError ? error ?? reply ?? "" : reply ?? "",
             ["session_id"] = sessionId,
             ["model"] = model,
-            ["usage"] = new Dictionary<string, object?>
+            ["usage"] = new JsonObject
             {
                 ["input_tokens"] = usage.PromptTokens,
                 ["output_tokens"] = usage.CompletionTokens,
@@ -951,11 +972,11 @@ public sealed class CliOptions
             payload["total_cost_usd"] = amount;
         // 只有校验通过才有 structured_output：下游可以只认这个字段，不必再解析 result 文本
         if (structuredOutput is not null)
-            payload["structured_output"] = structuredOutput;
+            payload["structured_output"] = AppJson.ToNode(structuredOutput);
 
         // stream-json 要求一行一个 JSON：缩进版只用于 json 模式（便于人读）
         var options = indented ? JsonOptions : CompactJsonOptions;
-        return JsonSerializer.Serialize(payload, options);
+        return payload.ToJsonString(options);
     }
 
     private static bool IsOption(string token) => token.Length > 1 && token[0] == '-';

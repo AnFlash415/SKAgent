@@ -3,12 +3,13 @@ using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
-using Microsoft.SemanticKernel;
+using SKAgent.Llm;
+using SKAgent.Core;
 
 namespace SKAgent.Plugins;
 
 /// <summary>
-/// 外部工具注册表插件：把 Tool/ 目录下已登记的可执行工具暴露为 KernelFunction，
+/// 外部工具注册表插件：把 Tool/ 目录下已登记的可执行工具暴露为 ToolFunction，
 /// 供 Agent 自动发现、读取说明并执行。
 ///
 /// 与技能插件（SkillRegistryPlugin）同模式：目录扫描 → 清单 → 注入系统提示。
@@ -135,39 +136,44 @@ public sealed class ToolRegistryPlugin
         // 兼容手写小写键（如仓库 Tool/tools.json）与程序写回的 PascalCase 历史文件。
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
         PropertyNameCaseInsensitive = true,
+        TypeInfoResolver = AppJsonContext.Default,
     };
 
     private string ManifestPath => Path.Combine(_registryRoot, ManifestFile);
 
     private ToolManifest LoadManifest()
     {
-        lock (_lock)
+        // 文件 IO + JSON 解析都在锁外：登记文件由 AtomicFile 原子替换，读到的要么是完整旧版要么是完整新版；
+        // _lock 只保护内存状态（_runningServices），不保护磁盘文件。
+        if (!File.Exists(ManifestPath))
+            return new ToolManifest();
+        try
         {
-            if (!File.Exists(ManifestPath))
-                return new ToolManifest();
-            try
-            {
-                return JsonSerializer.Deserialize<ToolManifest>(File.ReadAllText(ManifestPath), JsonOpts) ?? new ToolManifest();
-            }
-            catch
-            {
-                return new ToolManifest();
-            }
+            return JsonSerializer.Deserialize(File.ReadAllText(ManifestPath), JsonOpts.TypeInfo<ToolManifest>()) ?? new ToolManifest();
+        }
+        catch
+        {
+            return new ToolManifest();
         }
     }
 
     private void SaveManifest(ToolManifest manifest)
     {
-        lock (_lock)
-        {
-            Directory.CreateDirectory(_registryRoot);
-            File.WriteAllText(ManifestPath, JsonSerializer.Serialize(manifest, JsonOpts));
-        }
+        var json = JsonSerializer.Serialize(manifest, JsonOpts.TypeInfo<ToolManifest>());
+        Directory.CreateDirectory(_registryRoot);
+        AtomicFile.WriteAllText(ManifestPath, json, new System.Text.UTF8Encoding(false));
     }
 
     /// <summary>isValidName：与技能插件一致的小写标识符规则。</summary>
     private static bool IsValidName(string name) =>
         System.Text.RegularExpressions.Regex.IsMatch(name ?? string.Empty, "^[a-z0-9][a-z0-9_\\-]{0,63}$");
+
+    /// <summary>名称非法的统一文案：能算出合法候选时直接给出来（前缀「工具名不合法: 」不变，
+    /// <see cref="ToolFailure"/> 据此判失败）。</summary>
+    private static string InvalidNameMessage(string? name) =>
+        NameSuggestion.Suggest(name) is { } suggested
+            ? $"工具名不合法: {name}（合法化后是「{suggested}」，直接用这个名字重试即可）"
+            : $"工具名不合法: {name}（应为小写字母/数字/连字符/下划线，长度 ≤64）";
 
     private static string Quote(string s) => $"“{s}”";
 
@@ -191,7 +197,7 @@ public sealed class ToolRegistryPlugin
     /// 入口/目录已损坏的工具额外带一个 <c>health</c> 字段（healthy 时省略，不占上下文），
     /// 让模型不必对着一个跑不起来的工具白白浪费步数。
     /// </summary>
-    [KernelFunction("list_tools")]
+    [Tool("list_tools")]
     [ToolContract("列出外部工具",
         "需要外部能力时先看清单，别急着写临时脚本。",
         Quiet = true,
@@ -209,11 +215,11 @@ public sealed class ToolRegistryPlugin
                 Health = QuickHealth(t),
             })
             .ToList();
-        return JsonSerializer.Serialize(items, new JsonSerializerOptions { WriteIndented = false });
+        return JsonSerializer.Serialize(items, AppJsonContext.Default.ListToolInfoDto);
     }
 
     /// <summary>list_tools 的单条输出（键名固定小写，健康时省略 health）。</summary>
-    private sealed class ToolInfoDto
+    internal sealed class ToolInfoDto
     {
         [JsonPropertyName("name")] public string Name { get; set; } = "";
         [JsonPropertyName("type")] public string Type { get; set; } = "";
@@ -239,7 +245,7 @@ public sealed class ToolRegistryPlugin
     }
 
     /// <summary>读取某工具的完整登记信息，并附上历史使用经验（Tool/&lt;name&gt;/NOTES.md，若有）。</summary>
-    [KernelFunction("read_tool")]
+    [Tool("read_tool")]
     [ToolContract("读取工具说明与历史经验",
         "执行外部工具前先 read_tool，能看到之前记录在 NOTES.md 里的踩坑。",
         Quiet = true,
@@ -251,7 +257,7 @@ public sealed class ToolRegistryPlugin
         var tool = FindTool(name);
         if (tool is null)
             return $"工具未登记: {name}（可先放入 Tool/{name}/，再对话要求登记）";
-        var text = JsonSerializer.Serialize(tool, JsonOpts);
+        var text = JsonSerializer.Serialize(tool, JsonOpts.TypeInfo<ToolEntry>());
 
         // entry 未登记时不写回清单，而是现场探测后只在这里展示（派生事实不落盘，避免漂移）
         if (string.IsNullOrWhiteSpace(tool.Entry))
@@ -288,7 +294,7 @@ public sealed class ToolRegistryPlugin
     /// 记录一次使用某外部工具的经验/新用法/踩坑到 Tool/&lt;name&gt;/NOTES.md。
     /// 若类似内容已存在则不重复记录（去重：精确匹配 / 包含关系 / token 交集占比）。
     /// </summary>
-    [KernelFunction("note_tool_usage")]
+    [Tool("note_tool_usage")]
     [ToolContract("记录工具使用经验",
         "用出新用法或踩坑后记一条，下次 read_tool 能看到；自动去重。",
         Quiet = true)]
@@ -300,7 +306,7 @@ public sealed class ToolRegistryPlugin
         if (string.IsNullOrWhiteSpace(note))
             return "经验内容为空，未记录。";
         if (!IsValidName(name))
-            return $"工具名不合法: {name}";
+            return InvalidNameMessage(name);
         if (FindTool(name) is null)
             return $"工具未登记: {name}（可先放入 Tool/{name}/，再要求登记）";
 
@@ -325,7 +331,7 @@ public sealed class ToolRegistryPlugin
         var line = $"- [{DateTime.Now:yyyy-MM-dd HH:mm}] {noteTrimmed}";
         // 登记数据目录可能独立于 Tool/（状态目录），首次记录时这一层还不存在
         Directory.CreateDirectory(Path.GetDirectoryName(notesPath)!);
-        File.WriteAllText(notesPath, existing + line + "\n", System.Text.Encoding.UTF8);
+        AtomicFile.WriteAllText(notesPath, existing + line + "\n", System.Text.Encoding.UTF8);
         return $"已记录工具 {name} 的使用经验（写入 {name}/{NotesFile}）。";
     }
 
@@ -354,10 +360,11 @@ public sealed class ToolRegistryPlugin
     /// executable 型：前台运行带超时，返回退出码 + stdout/stderr（工作目录 = 工具所在目录）。
     /// service 型：后台启动，保存 PID，返回 endpoint 供 http_get/http_post 访问；已在运行则返回当前 PID。
     /// </summary>
-    [KernelFunction("run_tool")]
+    [Tool("run_tool")]
     [ToolContract("运行外部工具",
         "工作目录是工具自身目录，路径参数要按工具目录或绝对路径理解；服务型工具会后台启动。",
         "arguments 会原样拼进命令行；参数含多层引号或很长时改用脚本文件/配置文件传参，不要反复试转义。",
+        "若返回「已转入后台」，说明用户在你执行期间发了消息：先处理消息——工具没有停，稍后用 wait_command(pid) 取与前台一致的完整结果。",
         Quiet = true)]
     [Description("执行一个已登记的外部工具。executable 型返回运行输出；service 型在后台启动服务并返回 PID 与 endpoint（随后用 http_get/http_post 访问其 API）。")]
     public async Task<string> RunToolAsync(
@@ -366,12 +373,15 @@ public sealed class ToolRegistryPlugin
         [Description("executable 型执行超时毫秒数，默认 30000")] int timeoutMs = 30000,
         CancellationToken cancellationToken = default)
     {
+        // 名字校验必须排在 FindTool 前面：FindTool 遇非法名直接返回 null，先查它的话
+        // `run_tool("My Tool")` 会落到「工具未登记…可先放入 Tool/My Tool/」——反倒教模型去建非法目录，
+        // 下面这条 InvalidNameMessage 分支也就成了永远走不到的死代码。
+        if (!IsValidName(name))
+            return InvalidNameMessage(name);
+
         var tool = FindTool(name);
         if (tool is null)
             return $"工具未登记: {name}（可先放入 Tool/{name}/，再要求登记）";
-
-        if (!IsValidName(name))
-            return $"工具名不合法: {name}";
 
         return tool.Type switch
         {
@@ -381,14 +391,14 @@ public sealed class ToolRegistryPlugin
     }
 
     /// <summary>从 tools.json 注销一个已登记的外部工具（只移除登记条目，不删除 Tool/&lt;name&gt;/ 目录文件）。</summary>
-    [KernelFunction("unregister_tool")]
+    [Tool("unregister_tool")]
     [ToolContract("注销外部工具", Quiet = true)]
     [Description("注销一个已登记的外部工具：从 tools.json 移除其登记条目（不删除 Tool/<name>/ 目录）。若该工具是运行中的 service，会先停止。")]
     public string UnregisterTool(
         [Description("要注销的工具名，如 ffmpeg / qdrant")] string name)
     {
         if (!IsValidName(name))
-            return $"工具名不合法: {name}";
+            return InvalidNameMessage(name);
 
         var tool = FindTool(name);
         if (tool is null)
@@ -407,7 +417,7 @@ public sealed class ToolRegistryPlugin
     }
 
     /// <summary>停止一个已登记的 service 型后台工具（杀掉进程树并移除 PID 记录）。</summary>
-    [KernelFunction("stop_tool")]
+    [Tool("stop_tool")]
     [ToolContract("停止服务型外部工具", Quiet = true)]
     [Description("停止一个已登记的后台服务型（service）工具：杀掉对应后台进程并移除记录。")]
     public string StopTool(
@@ -421,11 +431,16 @@ public sealed class ToolRegistryPlugin
 
         var removed = false;
 
-        // 内存记录
-        if (_runningServices.TryGetValue(name, out var pid))
+        // 内存记录（锁只包住字典访问；杀进程在锁外做）
+        int? runningPid = null;
+        lock (_lock)
         {
-            KillProcess(pid);
-            _runningServices.Remove(name);
+            if (_runningServices.Remove(name, out var pid))
+                runningPid = pid;
+        }
+        if (runningPid is { } pidToKill)
+        {
+            KillProcess(pidToKill);
             removed = true;
         }
 
@@ -474,6 +489,8 @@ public sealed class ToolRegistryPlugin
             // 按原始字节读取，读回时用 DecodeWithEncoding 自动识别 UTF-8/GBK。
             // 中文 Windows 的工具（ffmpeg / qdrant 等）输出 GBK，硬按 UTF-8 解码会变成 \uFFFD。
         };
+        // 关闭 stdin：工具若弹交互提问（确认/密码），不能继承控制台一直等下去。
+        ProcessRunner.UseNonInteractiveInput(psi);
         if (isWindows)
         {
             // cmd 的引号规则与 CreateProcess 不同：ArgumentList 会把内部引号转义成 \"，cmd 不认。
@@ -490,65 +507,84 @@ public sealed class ToolRegistryPlugin
         var outPath = Path.Combine(_spillDirectory, $"tool-run-{stamp}.out");
         var errPath = Path.Combine(_spillDirectory, $"tool-run-{stamp}.err");
 
-        using var outCapture = new CommandPlugin.OutputCapture(outPath);
-        using var errCapture = new CommandPlugin.OutputCapture(errPath);
+        var outCapture = new CommandPlugin.OutputCapture(outPath);
+        var errCapture = new CommandPlugin.OutputCapture(errPath);
+        var displayCommand = $"{tool.Name} {arguments}".Trim();
 
-        using var proc = new Process { StartInfo = psi };
+        var proc = new Process { StartInfo = psi };
+        var startedAt = DateTime.Now;
+        // 被接管后所有权归登记表：不能再 Dispose 进程/捕获器、不能删日志、不能杀进程树。
+        var adopted = false;
         try
         {
             proc.Start();
         }
         catch (Exception ex)
         {
+            outCapture.Dispose();
+            errCapture.Dispose();
+            proc.Dispose();
             return $"工具启动失败: {ex.Message}";
         }
+
+        ProcessRunner.CloseInput(proc);   // EOF：交互提问走非交互默认值或快速失败
 
         // 输出被重定向（管道 / CI / 无界面模式）时没有动态计时行，改用静态心跳证明「还在跑」
         CommandPlugin.ProgressHeartbeat? heartbeat = null;
         if (Console.IsOutputRedirected)
         {
-            heartbeat = new CommandPlugin.ProgressHeartbeat($"{tool.Name} {arguments}".Trim());
+            heartbeat = new CommandPlugin.ProgressHeartbeat(displayCommand);
             heartbeat.Start();
         }
+
+        // 退出信号只建一次：让位等待与接管共用（见 BackgroundCommandRegistry.Entry.Exit）。
+        var exitTask = CommandPlugin.CreateExitSignal(proc);
 
         try
         {
             // 原始字节泵：边读边落盘（长任务期间可被外部 tail），同时把最新一行喂给进度通道
             var outPump = CommandPlugin.PumpAsync(proc.StandardOutput.BaseStream, outCapture);
             var errPump = CommandPlugin.PumpAsync(proc.StandardError.BaseStream, errCapture);
+            var pumps = Task.WhenAll(outPump, errPump);
 
-            // 超时与用户 Ctrl+C 同一条中断路径（此前 run_tool 只能等到 timeoutMs）
+            // 超时与用户 Ctrl+C 同一条中断路径（此前 run_tool 只能等到 timeoutMs）。
+            // 第三个出口：用户开口 → 转后台（不杀、不重跑），结果仍由 wait_command 续取。
             using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             linked.CancelAfter(Math.Max(1, timeoutMs));
             try
             {
-                await proc.WaitForExitAsync(linked.Token);
+                var adoptedMessage = await BackgroundCommandRegistry.WaitOrAdoptAsync(
+                    new BackgroundCommandRegistry.ForegroundJob(proc, exitTask, pumps,
+                        outCapture, errCapture, displayCommand, _spillDirectory, startedAt,
+                        (code, pipesHeld) => Describe(code, pipesHeld)),
+                    timeoutMs, linked.Token).ConfigureAwait(false);
+                if (adoptedMessage is not null)
+                {
+                    adopted = true;
+                    return adoptedMessage;
+                }
+            }
+            catch (TimeoutException)
+            {
+                try { proc.Kill(entireProcessTree: true); } catch { }
+                try { await Task.WhenAny(pumps, Task.Delay(1000)); } catch { }
+                return BuildInterruptedResult(tool, inner, timeoutMs, cancelled: false,
+                    outCapture, errCapture, outCapture.Path);
             }
             catch (OperationCanceledException)
             {
                 try { proc.Kill(entireProcessTree: true); } catch { }
-                try { await Task.WhenAny(Task.WhenAll(outPump, errPump), Task.Delay(1000)); } catch { }
+                try { await Task.WhenAny(pumps, Task.Delay(1000)); } catch { }
                 return BuildInterruptedResult(tool, inner, timeoutMs,
                     cancelled: cancellationToken.IsCancellationRequested,
                     outCapture, errCapture, outCapture.Path);
             }
 
-            await Task.WhenAll(outPump, errPump);
+            // 进程已退出，但输出泵可能还卡着（工具派生的后台进程握着管道写端）。
+            // 最多再等 2 秒，超时就带着已收集到的输出返回并说明——绝不能无限等待（见 WaitPumpsAsync）。
+            var pumpsDone = await CommandPlugin.WaitPumpsAsync(pumps);
 
-            var stdout = outCapture.ReadText();
-            var stderr = errCapture.ReadText();
-
-            var result = new StringBuilder();
-            result.AppendLine($"工具: {tool.Name}");
-            result.AppendLine($"退出码: {proc.ExitCode}");
-            if (stdout.Length > 0)
-                result.AppendLine($"标准输出:\n{stdout}");
-            if (stderr.Length > 0)
-                result.AppendLine($"错误输出:\n{stderr}");
-            if (stdout.Length == 0 && stderr.Length == 0)
-                result.AppendLine("（无输出）");
-
-            var limited = CommandPlugin.LimitOutput(tool.Name, result.ToString(), _spillDirectory, _maxOutputChars);
+            var limited = Describe(proc.ExitCode, pipesHeld: !pumpsDone);
             outCapture.DeleteFile();
             errCapture.DeleteFile();
             return limited;
@@ -560,7 +596,38 @@ public sealed class ToolRegistryPlugin
         finally
         {
             heartbeat?.Dispose();
-            try { if (!proc.HasExited) proc.Kill(entireProcessTree: true); } catch { }
+            if (!adopted)
+            {
+                try { if (!proc.HasExited) proc.Kill(entireProcessTree: true); } catch { }
+                proc.Dispose();
+                outCapture.Dispose();
+                errCapture.Dispose();
+            }
+        }
+
+        // 结果渲染：正常路径与被接管后的结算共用（转后台后 wait_command 拿到的就是这份完整结果）。
+        // pipesHeld：进程已退出但输出泵没在宽限期内收完（管道被子进程占着）——
+        // 此时「（无输出）」是假的，必须换成 PipeHeldNote。
+        string Describe(int exitCode, bool pipesHeld = false)
+        {
+            var stdout = outCapture.ReadText();
+            var stderr = errCapture.ReadText();
+
+            var result = new StringBuilder();
+            result.AppendLine($"工具: {tool.Name}");
+            result.AppendLine($"退出码: {exitCode}");
+            if (stdout.Length > 0)
+                result.AppendLine($"标准输出:\n{stdout}");
+            if (stderr.Length > 0)
+                result.AppendLine($"错误输出:\n{stderr}");
+            if (stdout.Length == 0 && stderr.Length == 0 && !pipesHeld)
+                result.AppendLine("（无输出）");
+            if (outCapture.OutputLost || errCapture.OutputLost)
+                result.AppendLine(CommandPlugin.MissingOutputNote);
+            if (pipesHeld)
+                result.AppendLine(CommandPlugin.PipeHeldNote);
+
+            return CommandPlugin.LimitOutput(tool.Name, result.ToString(), _spillDirectory, _maxOutputChars);
         }
     }
 
@@ -639,13 +706,15 @@ public sealed class ToolRegistryPlugin
     private string StartService(ToolEntry tool)
     {
         // 已在运行（内存或持久化 PID 有效）则返回现状
-        if (_runningServices.TryGetValue(tool.Name, out var pid) && IsProcessAlive(pid))
-            return $"服务 {tool.Name} 已在运行，PID={pid}，endpoint={tool.Endpoint ?? "(未配置)"}。可用 http_get/http_post 访问。";
+        int knownPid;
+        lock (_lock) _runningServices.TryGetValue(tool.Name, out knownPid);
+        if (knownPid != 0 && IsProcessAlive(knownPid))
+            return $"服务 {tool.Name} 已在运行，PID={knownPid}，endpoint={tool.Endpoint ?? "(未配置)"}。可用 http_get/http_post 访问。";
 
         var pids = LoadPids();
         if (pids.TryGetValue(tool.Name, out var savedEntry) && IsProcessAlive(savedEntry.Pid))
         {
-            _runningServices[tool.Name] = savedEntry.Pid;
+            lock (_lock) _runningServices[tool.Name] = savedEntry.Pid;
             return $"服务 {tool.Name} 已在运行，PID={savedEntry.Pid}，endpoint={tool.Endpoint ?? "(未配置)"}。可用 http_get/http_post 访问。";
         }
 
@@ -664,9 +733,11 @@ public sealed class ToolRegistryPlugin
                 CreateNoWindow = true,
                 RedirectStandardOutput = true,   // 避免服务输出刷屏；不接则进程输出会阻塞
                 RedirectStandardError = true,
-                StandardOutputEncoding = Encoding.UTF8,
-                StandardErrorEncoding = Encoding.UTF8,
+                // 不设 StandardOutputEncoding / StandardErrorEncoding：与 run_command 同一口径——
+                // 按原始字节读取，读回时用 DecodeWithEncoding 自动识别 UTF-8/GBK。
             };
+            // 服务进程同样要关 stdin：某些服务首次启动会问初始化选项，继承控制台会一直等。
+            ProcessRunner.UseNonInteractiveInput(psi);
             // entry 首段之后的部分为启动参数
             var entryFirst = tool.Entry!.Trim().Split(' ', 2, StringSplitOptions.RemoveEmptyEntries);
             var argPart = entryFirst.Length > 1 ? entryFirst[1].Trim() : "";
@@ -677,17 +748,44 @@ public sealed class ToolRegistryPlugin
             }
 
             var proc = new Process { StartInfo = psi };
-            if (!proc.Start())
-                return $"服务 {tool.Name} 启动失败（Start 返回 false）";
+            try
+            {
+                if (!proc.Start())
+                {
+                    proc.Dispose();
+                    return $"服务 {tool.Name} 启动失败（Start 返回 false）";
+                }
+            }
+            catch
+            {
+                // Start 抛异常时 Process 还没交出去，这里必须释放，否则进程句柄泄漏。
+                proc.Dispose();
+                throw;
+            }
 
-            // 弃读输出线程，避免子进程写满管道阻塞（Qdrant 等会持续打日志）
-            _ = Task.Run(async () => { try { await proc.StandardOutput.ReadToEndAsync(); } catch { } });
-            _ = Task.Run(async () => { try { await proc.StandardError.ReadToEndAsync(); } catch { } });
-
+            ProcessRunner.CloseInput(proc);
             var startedPid = proc.Id;
-            _runningServices[tool.Name] = startedPid;
-            pids[tool.Name] = new PidEntry { Pid = startedPid, StartedAt = DateTime.Now, Name = tool.Name, Endpoint = tool.Endpoint };
-            SavePids(pids);
+
+            // 弃读输出线程，避免子进程写满管道阻塞（Qdrant 等会持续打日志）。
+            // 两路都读到 EOF（服务已退出或关了输出）后释放 Process，否则进程句柄会一直挂在本进程里；
+            // 服务本身的生死由 PID 文件 + stop_tool 管理，不依赖这个对象。
+            var drainOut = Task.Run(async () => { try { await proc.StandardOutput.ReadToEndAsync(); } catch { } });
+            var drainErr = Task.Run(async () => { try { await proc.StandardError.ReadToEndAsync(); } catch { } });
+            _ = Task.WhenAll(drainOut, drainErr).ContinueWith(_ => proc.Dispose(), TaskScheduler.Default);
+
+            lock (_lock) _runningServices[tool.Name] = startedPid;
+            try
+            {
+                pids[tool.Name] = new PidEntry { Pid = startedPid, StartedAt = DateTime.Now, Name = tool.Name, Endpoint = tool.Endpoint };
+                SavePids(pids);
+            }
+            catch (Exception ex)
+            {
+                // 服务已经起来了：PID 文件写失败不能误报成「启动失败」（调用方会以为没起、再启一个）。
+                // 内存表里已有 PID，本进程内 stop_tool 仍可用；只如实告知持久化没写进去。
+                return $"已启动服务 {tool.Name}，PID={startedPid}，但记录 PID 文件失败: {ex.Message}。"
+                    + $"endpoint={tool.Endpoint ?? "(尚未配置 endpoint)"}。可用 http_get/http_post 访问其 API，停止用 stop_tool。";
+            }
 
             return $"已启动服务 {tool.Name}，PID={startedPid}，endpoint={tool.Endpoint ?? "(尚未配置 endpoint)"}。可用 http_get/http_post 访问其 API。停止用 stop_tool。";
         }
@@ -754,7 +852,7 @@ public sealed class ToolRegistryPlugin
     // ---------------------------------------------------------------
     // PID 持久化（<Tool>/.pids.json，跨启动/跨进程可停止）
     // ---------------------------------------------------------------
-    private sealed class PidEntry
+    internal sealed class PidEntry
     {
         public string Name { get; set; } = "";
         public int Pid { get; set; }
@@ -766,29 +864,30 @@ public sealed class ToolRegistryPlugin
 
     private Dictionary<string, PidEntry> LoadPids()
     {
-        lock (_lock)
+        // 文件 IO 在锁外：PID 文件由 AtomicFile 原子替换，读到的是完整旧版或完整新版
+        if (!File.Exists(PidsPath))
+            return new Dictionary<string, PidEntry>(StringComparer.OrdinalIgnoreCase);
+        try
         {
-            if (!File.Exists(PidsPath))
-                return new Dictionary<string, PidEntry>(StringComparer.OrdinalIgnoreCase);
-            try
-            {
-                return JsonSerializer.Deserialize<Dictionary<string, PidEntry>>(File.ReadAllText(PidsPath))
-                       ?? new Dictionary<string, PidEntry>(StringComparer.OrdinalIgnoreCase);
-            }
-            catch
-            {
-                return new Dictionary<string, PidEntry>(StringComparer.OrdinalIgnoreCase);
-            }
+            // 必须与 SavePids 用同一套选项：文件按 camelCase 写出，按默认（大小写敏感、PascalCase）读回时
+            // 每条都读成 Pid=0——跨实例 stop_tool 报「已停止」却没杀进程、run_tool 认不出在跑又起一个。
+            // 读出的字典默认比较器是大小写敏感的，这里换回与内存表一致的 OrdinalIgnoreCase。
+            var loaded = JsonSerializer.Deserialize(File.ReadAllText(PidsPath), JsonOpts.TypeInfo<Dictionary<string, PidEntry>>());
+            return loaded is null
+                ? new Dictionary<string, PidEntry>(StringComparer.OrdinalIgnoreCase)
+                : new Dictionary<string, PidEntry>(loaded, StringComparer.OrdinalIgnoreCase);
+        }
+        catch
+        {
+            return new Dictionary<string, PidEntry>(StringComparer.OrdinalIgnoreCase);
         }
     }
 
     private void SavePids(Dictionary<string, PidEntry> pids)
     {
-        lock (_lock)
-        {
-            Directory.CreateDirectory(_registryRoot);
-            File.WriteAllText(PidsPath, JsonSerializer.Serialize(pids, JsonOpts));
-        }
+        var json = JsonSerializer.Serialize(pids, JsonOpts.TypeInfo<Dictionary<string, PidEntry>>());
+        Directory.CreateDirectory(_registryRoot);
+        AtomicFile.WriteAllText(PidsPath, json, new System.Text.UTF8Encoding(false));
     }
 
     // ---------------------------------------------------------------
@@ -905,26 +1004,69 @@ public sealed class ToolRegistryPlugin
                 RedirectStandardError = true,
                 UseShellExecute = false,
                 CreateNoWindow = true,
-                StandardOutputEncoding = System.Text.Encoding.UTF8,
-                StandardErrorEncoding = System.Text.Encoding.UTF8,
+                // 不设 StandardOutputEncoding / StandardErrorEncoding：与 run_command 同一口径，
+                // 按原始字节读取，DecodeWithEncoding 自动识别 UTF-8/GBK。
                 Arguments = isWindows ? $"/c {quote}{exePath}{quote} --help" : $"-c {quote}{exePath}{quote} --help",
             };
+            // 探测进程也关 stdin：某些 CLI 的 --help 会分页/提问，等下去只会白占 5 秒。
+            ProcessRunner.UseNonInteractiveInput(psi);
             using var proc = new Process { StartInfo = psi };
             proc.Start();
-            var stdout = proc.StandardOutput.ReadToEndAsync();
-            var stderr = proc.StandardError.ReadToEndAsync();
-            if (!proc.WaitForExit(5000))
+            ProcessRunner.CloseInput(proc);
+            // 原始字节读取，读回再解码（不能 await WaitForExit 之前就同步等，否则 Ctrl+C 插不进去）
+            var stdout = ReadRawBytesAsync(proc.StandardOutput.BaseStream);
+            var stderr = ReadRawBytesAsync(proc.StandardError.BaseStream);
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeout.CancelAfter(5000);
+            try
+            {
+                await proc.WaitForExitAsync(timeout.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
             {
                 try { proc.Kill(entireProcessTree: true); } catch { }
+                if (ct.IsCancellationRequested) throw;
                 return null;
             }
-            var text = (await stdout).Trim();
-            if (text.Length == 0) text = (await stderr).Trim();
+            var text = FileSystemPlugin.DecodeMixedLines(await AwaitOrEmptyAsync(stdout).ConfigureAwait(false)).Trim();
+            if (text.Length == 0)
+                text = FileSystemPlugin.DecodeMixedLines(await AwaitOrEmptyAsync(stderr).ConfigureAwait(false)).Trim();
             return text.Length > 3 * 1024 ? text[..(3 * 1024)] + "…(截断)" : text;
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            // 用户取消探测：向上抛，不能伪装成「没拿到 --help」。
+            throw;
         }
         catch
         {
             return null;
+        }
+    }
+
+    /// <summary>把流读到 EOF，返回原始字节（不经过任何文本解码）。</summary>
+    private static async Task<byte[]> ReadRawBytesAsync(Stream stream)
+    {
+        using var ms = new MemoryStream();
+        await stream.CopyToAsync(ms).ConfigureAwait(false);
+        return ms.ToArray();
+    }
+
+    /// <summary>
+    /// 进程已退出后等读取任务收尾：最多再等 1 秒。孙进程可能还占着管道导致 EOF 迟迟不来，
+    /// 不能为此把整个探测挂住；超时就放弃（返回空）。
+    /// </summary>
+    private static async Task<byte[]> AwaitOrEmptyAsync(Task<byte[]> read)
+    {
+        if (await Task.WhenAny(read, Task.Delay(1000)).ConfigureAwait(false) != read)
+            return [];
+        try
+        {
+            return await read.ConfigureAwait(false);
+        }
+        catch
+        {
+            return [];
         }
     }
 
@@ -992,7 +1134,7 @@ public sealed class ToolRegistryPlugin
     private const string serviceConst = "service";
 
     // ---------------------------------------------------------------
-    // 新工具扫描与交互登记（启动流程调用，非 KernelFunction）
+    // 新工具扫描与交互登记（启动流程调用，非 ToolFunction）
     // ---------------------------------------------------------------
 
     /// <summary>
@@ -1124,17 +1266,15 @@ public sealed class ToolRegistryPlugin
         var added = new List<string>();
         foreach (var dirName in unregistered)
         {
-            Console.WriteLine($"\n发现未登记的工具目录: {dirName}");
-            // 竖直选项选择：↑/↓ 移动 + 回车确认，或直接按数字（默认 1=登记）；末尾附「沟通讨论」
-            var registerSel = Prompt.AskChoice($"  是否登记为工具 {Quote(dirName)}？", ["登记", "跳过"], defaultIndex: 0, addDiscuss: true);
-            if (registerSel.IsDiscuss)
-            {
-                Console.WriteLine($"  （选择沟通讨论——跳过登记 {dirName}，交由用户沟通）。");
-                continue;
-            }
+            Console.WriteLine();
+            Console.WriteLine(CommandOutput.Head($"发现未登记的工具目录: {dirName}"));
+            // 竖直选项选择：↑/↓ 移动 + 回车确认，或直接按数字（默认 1=登记）。
+            // 不追加「沟通讨论」：这里是宿主侧的 /register-tool 流程，没有「本轮叫停交给模型」这回事，
+            // 选了它和选「跳过」逐字同效（都是 continue），两个标签并列只会让人以为有区别。
+            var registerSel = Prompt.AskChoice($"  是否登记为工具 {Quote(dirName)}？", ["登记", "跳过"], defaultIndex: 0);
             if (registerSel.IsCancel || registerSel.SingleIndex != 0)
             {
-                Console.WriteLine($"  跳过 {dirName}。");
+                Console.WriteLine(CommandOutput.Hint($"跳过 {dirName}。"));
                 continue;
             }
 
@@ -1145,14 +1285,15 @@ public sealed class ToolRegistryPlugin
             var llmJson = (string?)null;
             if (_llmExtractor is not null)
             {
-                Console.WriteLine($"> 正在自动检索并分析 {dirName} 目录...");
+                Console.WriteLine(CommandOutput.Running($"正在自动检索并分析 {dirName} 目录..."));
                 try
                 {
                     var probe = await BuildProbeContextAsync(dirName, detect, ct);
                     if (probe.Length > 0)
                     {
-                        // 预览探测上下文（便于了解模型看到了什么）
-                        Console.WriteLine($"  （探测上下文，前 300 字）\n  {probe[..Math.Min(300, probe.Length)].ReplaceLineEndings("\n  ")}");
+                        // 预览探测上下文（便于了解模型看到了什么）：标题走区块槽，正文原样输出
+                        Console.WriteLine(CommandOutput.Section("探测上下文（前 300 字）"));
+                        Console.WriteLine(probe[..Math.Min(300, probe.Length)].ReplaceLineEndings("\n"));
                     }
                     llmJson = await _llmExtractor(dirName, probe, ct);
                     if (!string.IsNullOrWhiteSpace(llmJson))
@@ -1171,21 +1312,22 @@ public sealed class ToolRegistryPlugin
                 var legacyEntry = await RegisterToolLegacyAsync(dirName, detect, ct);
                 if (legacyEntry is null)
                 {
-                    Console.WriteLine($"~ 跳过 {dirName}。");
+                    Console.WriteLine(CommandOutput.Hint($"跳过 {dirName}。"));
                     continue;
                 }
                 SaveToolEntry(legacyEntry);
                 added.Add(legacyEntry.Name);
-                Console.WriteLine($"+ 已登记工具: {legacyEntry.Name}（type={legacyEntry.Type}）");
+                Console.WriteLine(CommandOutput.Success($"已登记工具: {legacyEntry.Name}（type={legacyEntry.Type}）"));
                 continue;
             }
 
-            // 类型：竖直选项选择（↑/↓ + 回车，或直接按数字）；默认 LLM 提炼的类型
+            // 类型：竖直选项选择（↑/↓ + 回车，或直接按数字）；默认 LLM 提炼的类型。
+            // 同样不追加「沟通讨论」：这里选了它也只是跳过登记，与 Esc 同效。
             var typeDefault = draft.Type == "service" ? 1 : 0;
-            var typeSel = Prompt.AskChoice("  类型（前台执行或后台服务）：", ["executable（前台执行）", "service（后台服务）"], typeDefault, addDiscuss: true);
+            var typeSel = Prompt.AskChoice("  类型（前台执行或后台服务）：", ["executable（前台执行）", "service（后台服务）"], typeDefault);
             if (typeSel.IsCancel || typeSel.IsDiscuss)
             {
-                Console.WriteLine($"  跳过 {dirName}。");
+                Console.WriteLine(CommandOutput.Hint($"跳过 {dirName}。"));
                 continue;
             }
             var type = typeSel.SingleIndex == 1 ? "service" : "executable";
@@ -1196,7 +1338,7 @@ public sealed class ToolRegistryPlugin
                 var sanitized = new string(name.ToLowerInvariant().Where(char.IsLetterOrDigit).Take(20).ToArray());
                 if (sanitized.Length == 0) sanitized = "tool";
                 name = sanitized;
-                Console.WriteLine($"  名称非法，已规范化为: {name}");
+                Console.WriteLine(CommandOutput.Warning($"名称非法，已规范化为: {name}"));
             }
 
             var desc = Prompt.AskLine($"  用途描述（一句话，模型据此判断何时使用）[默认 {draft.Description}] ",
@@ -1241,7 +1383,7 @@ public sealed class ToolRegistryPlugin
                 AddedAt = DateTime.Now,
             });
             added.Add(name);
-            Console.WriteLine($"+ 已登记工具: {name}（type={type}）");
+            Console.WriteLine(CommandOutput.Success($"已登记工具: {name}（type={type}）"));
         }
 
         if (added.Count == 0)
@@ -1266,13 +1408,13 @@ public sealed class ToolRegistryPlugin
         var type = string.Empty;
         if (detect is not null)
         {
-            var sel = Prompt.AskChoice("  类型（前台执行或后台服务）：", ["executable（前台执行）", "service（后台服务）"], defaultIndex: 0, addDiscuss: true);
+            var sel = Prompt.AskChoice("  类型（前台执行或后台服务）：", ["executable（前台执行）", "service（后台服务）"], defaultIndex: 0);
             if (sel.IsCancel || sel.IsDiscuss) return null;
             type = sel.SingleIndex == 1 ? "service" : "executable";
         }
         else
         {
-            var sel = Prompt.AskChoice("  类型（未探测到可执行文件，默认后台服务）：", ["executable（前台执行）", "service（后台服务）"], defaultIndex: 1, addDiscuss: true);
+            var sel = Prompt.AskChoice("  类型（未探测到可执行文件，默认后台服务）：", ["executable（前台执行）", "service（后台服务）"], defaultIndex: 1);
             if (sel.IsCancel || sel.IsDiscuss) return null;
             type = sel.SingleIndex == 1 ? "service" : "executable";
         }
@@ -1283,7 +1425,7 @@ public sealed class ToolRegistryPlugin
             var sanitized = new string(name.ToLowerInvariant().Where(char.IsLetterOrDigit).Take(20).ToArray());
             if (sanitized.Length == 0) sanitized = "tool";
             name = sanitized;
-            Console.WriteLine($"  名称非法，已规范化为: {name}");
+            Console.WriteLine(CommandOutput.Warning($"名称非法，已规范化为: {name}"));
         }
 
         var desc = Prompt.AskLine("  用途描述（一句话，模型据此判断何时使用）: ", "")?.Trim() ?? "";

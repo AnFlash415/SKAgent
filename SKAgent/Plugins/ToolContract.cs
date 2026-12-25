@@ -1,11 +1,9 @@
 using System.Collections.Frozen;
-using System.Reflection;
-using Microsoft.SemanticKernel;
 
 namespace SKAgent.Plugins;
 
 /// <summary>
-/// 工具自带的行为契约，直接标注在做 <c>[KernelFunction]</c> 的方法上。
+/// 工具自带的行为契约，直接标注在做 <c>[Tool]</c> 的方法上。
 ///
 /// 以前这些信息分散在两处容易漂移：<see cref="ToolPromptCatalog"/> 的静态字典（系统提示的
 /// 【工具契约】）与 <c>AgentService.IsQuietCall</c> 的字符串清单（进度行是否可用动态计时）。
@@ -44,31 +42,23 @@ public sealed class ToolContractAttribute : Attribute
 }
 
 /// <summary>
-/// 工具契约注册表：反射扫描本程序集里带 <see cref="ToolContractAttribute"/> 的函数方法，
-/// 用 <c>[KernelFunction]</c> 的名字建索引（与模型实际调用的名字一致），只构建一次并冻结。
+/// 工具契约注册表：本程序集里带 <see cref="ToolContractAttribute"/> 的公开方法由源生成器在编译期收集
+/// （<c>GeneratedContracts()</c>，见 SKAgent.Generators），用工具函数的名字建索引（与模型实际调用的名字一致），
+/// 只构建一次并冻结。
 /// </summary>
-public static class ToolContracts
+public static partial class ToolContracts
 {
     private static readonly Lazy<FrozenDictionary<string, ToolContractAttribute>> Registry =
         new(Build, LazyThreadSafetyMode.ExecutionAndPublication);
 
+    /// <summary>生成的契约表（同名已在编译期去重：先到先得，重复处报 SKTG007）。</summary>
+    private static partial KeyValuePair<string, ToolContractAttribute>[] GeneratedContracts();
+
     private static FrozenDictionary<string, ToolContractAttribute> Build()
     {
         var map = new Dictionary<string, ToolContractAttribute>(StringComparer.OrdinalIgnoreCase);
-        const BindingFlags flags = BindingFlags.Public | BindingFlags.Instance | BindingFlags.Static;
-        foreach (var type in typeof(ToolContracts).Assembly.GetTypes())
-        {
-            if (type.IsAbstract && !type.IsSealed) continue;
-            foreach (var method in type.GetMethods(flags))
-            {
-                if (method.GetCustomAttribute<ToolContractAttribute>(inherit: false) is not { } contract)
-                    continue;
-                var name = method.GetCustomAttribute<KernelFunctionAttribute>(inherit: false)?.Name
-                           ?? method.Name;
-                // 同名先到先得：一个工具只应有一处定义
-                map.TryAdd(name, contract);
-            }
-        }
+        foreach (var (name, contract) in GeneratedContracts())
+            map.TryAdd(name, contract);
         return map.ToFrozenDictionary(StringComparer.OrdinalIgnoreCase);
     }
 

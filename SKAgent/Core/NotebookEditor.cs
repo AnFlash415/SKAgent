@@ -327,11 +327,11 @@ public static class NotebookEditor
         {
             if (normalized[i] != '\n')
                 continue;
-            array.Add(JsonValue.Create(normalized[start..(i + 1)]));
+            array.Add((JsonNode?)JsonValue.Create(normalized[start..(i + 1)]));
             start = i + 1;
         }
         if (start < normalized.Length)
-            array.Add(JsonValue.Create(normalized[start..]));
+            array.Add((JsonNode?)JsonValue.Create(normalized[start..]));
         return array;
     }
 

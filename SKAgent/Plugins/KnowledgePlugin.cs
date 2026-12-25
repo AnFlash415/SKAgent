@@ -2,8 +2,9 @@ using System.ComponentModel;
 using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
-using Microsoft.SemanticKernel;
+using SKAgent.Llm;
 
 namespace SKAgent.Plugins;
 
@@ -52,6 +53,48 @@ public sealed class KnowledgePlugin
         return c;
     }
 
+    /// <summary>
+    /// 把不合法的分类名「修」成一个合法候选，供错误提示直接给出可用的名字。
+    ///
+    /// <para>
+    /// 实测会话 <c>20261117-162111</c>：模型想记录「Web Office开发经验」，被
+    /// <see cref="SanitizeCategory"/> 拒了（空格不合法），错误提示只说了规则，模型只好再猜一次
+    /// 才凑出「WebOffice开发经验」。这条路**完全确定**——去掉非法字符就完事，没有歧义，
+    /// 属于「程序能算的就别让模型猜」的典型。
+    /// </para>
+    ///
+    /// <para>
+    /// 规则与 <see cref="SanitizeCategory"/> 严格相反：删掉所有非「汉字/字母/数字/下划线/连字符」
+    /// 的字符（空格、点、斜杠、括号…），再按 32 字符上限截断。修完仍为空（输入全是符号）返回 null。
+    /// 纯函数，E2E 直接断言。
+    /// </para>
+    /// </summary>
+    public static string? SuggestCategory(string? category)
+    {
+        if (string.IsNullOrWhiteSpace(category)) return null;
+        var sb = new StringBuilder(category.Length);
+        foreach (var ch in category.Trim())
+        {
+            // 与校验正则的 \p{L}\p{N}_\- 严格同口径：char.IsLetter 覆盖汉字等 Unicdoe 字母，
+            // char.IsNumber 覆盖 \p{N} 全部数字类（IsDigit 只认 Nd，会漏掉 ½ 这类）。
+            if (char.IsLetter(ch) || char.IsNumber(ch) || ch == '_' || ch == '-')
+                sb.Append(ch);
+        }
+        if (sb.Length == 0) return null;
+        var suggested = sb.Length > 32 ? sb.ToString(0, 32) : sb.ToString();
+        return string.Equals(suggested, category.Trim(), StringComparison.Ordinal) ? null : suggested;
+    }
+
+    /// <summary>分类不合法的统一文案：保留「分类名不合法: 」前缀（<see cref="ToolFailure"/> 据此判失败），
+    /// 并在能算出合法候选时直接把名字给出来。</summary>
+    private static string InvalidCategoryMessage(string? category, bool withRule = true)
+    {
+        var msg = $"分类名不合法: {category}";
+        if (SuggestCategory(category) is { } suggested)
+            return $"{msg}（按规则合法化后是「{suggested}」，直接用这个名字重试即可）";
+        return withRule ? msg + "（仅允许中文/字母/数字/下划线/连字符，最多 32 字符）" : msg;
+    }
+
     /// <summary>分类对应的文件完整路径。category 须先经 <see cref="SanitizeCategory"/> 校验。</summary>
     private string CategoryPath(string category)
         => Path.Combine(_knowledgeRoot, category + ".md");
@@ -76,15 +119,15 @@ public sealed class KnowledgePlugin
     }
 
     /// <summary>列出所有知识分类（分类名 + 文件大小 + 条目数）。</summary>
-    [KernelFunction("list_knowledge")]
+    [Tool("list_knowledge")]
     [ToolContract("列出知识分类",
         "接到任务先看有没有相关分类，命中就 read_knowledge 复用，不要从头摸索。",
         Quiet = true,
         Parallel = true)]
-    [Description("列出知识库所有分类（知识分类名 + 文件大小 + 条目数）。知识库是 Agent 通过学习沉淀的可复用经验，每分类一个 Markdown 文件。")]
+    [Description("列出知识库所有分类（知识分类名 + 文件大小 + 条目数）。知识库是代理通过学习沉淀的可复用经验，每分类一个 Markdown 文件。")]
     public string ListKnowledge()
     {
-        var items = new List<object>();
+        var items = new JsonArray();
         foreach (var cat in ListCategories())
         {
             long size = 0;
@@ -102,10 +145,13 @@ public sealed class KnowledgePlugin
             {
                 // 不可读分类：仅给名字
             }
-            items.Add(new { category = cat.Name, bytes = size, entries = count, summary });
+            items.Add((JsonNode)new JsonObject
+            {
+                ["category"] = cat.Name, ["bytes"] = size, ["entries"] = count, ["summary"] = summary,
+            });
         }
         // 不转义中文，让清单注入系统提示时可直接读（模型看分类名不需要 \uXXXX）
-        return JsonSerializer.Serialize(items, new JsonSerializerOptions
+        return items.ToJsonString(new JsonSerializerOptions
         {
             WriteIndented = false,
             Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
@@ -205,7 +251,7 @@ public sealed class KnowledgePlugin
     }
 
     /// <summary>读取某分类的全部知识内容。</summary>
-    [KernelFunction("read_knowledge")]
+    [Tool("read_knowledge")]
     [ToolContract("读取某类知识全文", Quiet = true, Parallel = true)]
     [Description("读取知识库某个分类的完整内容（该类目下沉淀的可复用经验/结论/踩坑）。分类名可用 list_knowledge 查看。")]
     public string ReadKnowledge(
@@ -213,7 +259,7 @@ public sealed class KnowledgePlugin
     {
         var cat = SanitizeCategory(category);
         if (cat is null)
-            return $"分类名不合法: {category}";
+            return InvalidCategoryMessage(category, withRule: false);
         var path = CategoryPath(cat);
         if (!File.Exists(path))
             return $"暂无该分类: {cat}（可用 note_knowledge 记录第一条经验创建它）";
@@ -235,7 +281,7 @@ public sealed class KnowledgePlugin
     /// 把一条学习到的可复用经验/结论/踩坑记录到知识库对应分类。
     /// 若该分类已有类似内容则自动去重，不重复记录。
     /// </summary>
-    [KernelFunction("note_knowledge")]
+    [Tool("note_knowledge")]
     [ToolContract("沉淀可复用经验",
         "任务完成或踩坑后记录「这类任务怎么做」；自动去重，重复内容不会写入。",
         Quiet = true)]
@@ -246,7 +292,7 @@ public sealed class KnowledgePlugin
     {
         var cat = SanitizeCategory(category);
         if (cat is null)
-            return $"分类名不合法: {category}（仅允许中文/字母/数字/下划线/连字符，最多 32 字符）";
+            return InvalidCategoryMessage(category);
 
         var note = content?.Trim();
         if (string.IsNullOrWhiteSpace(note))

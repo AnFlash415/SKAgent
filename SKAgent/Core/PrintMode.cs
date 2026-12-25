@@ -99,14 +99,16 @@ public static class PrintMode
 
                 foreach (var turnPrompt in prompts)
                 {
-                    reply = (await agent.SendAsync(turnPrompt, ct)).Trim();
+                    var (turnText, turnImages) = EnrichForSend(turnPrompt, agent);
+                    reply = (await agent.SendAsync(turnText, turnImages, ct)).Trim();
                     if (stream is not null)
                         stream.AssistantMessage(reply);
                 }
             }
             else
             {
-                reply = (await agent.SendAsync(prompt, ct)).Trim();
+                var (sendText, sendImages) = EnrichForSend(prompt, agent);
+                reply = (await agent.SendAsync(sendText, sendImages, ct)).Trim();
             }
 
             // 结构化输出：解析 → 校验 → 重新格式化。不凭「看起来像 JSON」放过，
@@ -187,7 +189,13 @@ public static class PrintMode
                     agent?.LastTurnUsage ?? TokenUsage.Zero, agent?.LastTurnCost,
                     isError: true, error: ex.Message));
             else
+            {
                 Console.Error.WriteLine($"[失败] {ex.Message}");
+                // 「网关不认识这个模型名」换模型即可解决，给一条可执行提示；
+                // JSON/stream-json 的 error 字段仍保留原始报错，不掺入建议文本。
+                if (ModelNameResolver.IsUnknownModel(ex))
+                    Console.Error.WriteLine(ModelNameResolver.OneLine(ex, agent?.CurrentModel ?? settings.Model));
+            }
             return 1;
         }
         finally
@@ -201,5 +209,21 @@ public static class PrintMode
                 catch (Exception ex) { Console.Error.WriteLine($"[清理失败] {ex.Message}"); }
             }
         }
+    }
+
+    /// <summary>
+    /// 无界面模式的输入预处理：与交互模式、执行中消息共用 <see cref="InputEnrichment"/>。
+    /// 不处理 <c>@session:</c>——无界面模式没有交互输入栏的会话浏览语境，且提示只写 stderr，
+    /// 宿主拿不到「已引用哪个会话」的回执（需要时单独评估）。
+    /// </summary>
+    private static (string Text, IReadOnlyList<ImageAttachment>? Images) EnrichForSend(
+        string input, AgentService agent)
+    {
+        var enriched = InputEnrichment.Prepare(input, agent.WorkingRoot);
+        foreach (var notice in enriched.Notices)
+            Console.Error.WriteLine(notice.Level == InputNoticeLevel.Warning
+                ? $"[警告] {notice.Text}"
+                : notice.Text);
+        return (enriched.Text, enriched.Images.Count > 0 ? enriched.Images : null);
     }
 }

@@ -57,8 +57,11 @@ public static class ClipboardText
         };
     }
 
-    /// <summary>读取当前剪贴板里的文本（同步；输入线程直接调用，读不到就返回失败提示）。</summary>
-    public static ClipboardTextResult TryRead()
+    /// <summary>读取当前剪贴板里的文本（同步包装；输入线程直接调用，读不到就返回失败提示）。</summary>
+    public static ClipboardTextResult TryRead() => TryReadAsync().GetAwaiter().GetResult();
+
+    /// <summary>异步读取当前剪贴板里的文本；非 Windows 外部命令走真正异步等待，超时会杀进程树。</summary>
+    public static async Task<ClipboardTextResult> TryReadAsync(CancellationToken cancellationToken = default)
     {
         if (OperatingSystem.IsWindows())
         {
@@ -77,7 +80,8 @@ public static class ClipboardText
         var failures = new List<string>();
         foreach (var provider in ProvidersFor(OperatingSystem.IsMacOS()))
         {
-            var (text, error) = ReadViaProcess(provider);
+            cancellationToken.ThrowIfCancellationRequested();
+            var (text, error) = await ReadViaProcessAsync(provider, cancellationToken).ConfigureAwait(false);
             if (error is not null)
             {
                 failures.Add($"{provider.Label}：{error}");
@@ -110,10 +114,13 @@ public static class ClipboardText
     }
 
     /// <summary>
-    /// 把文本写入系统剪贴板（/copy 用；同步，失败返回可读提示不抛异常）。
+    /// 把文本写入系统剪贴板（/copy 用；同步包装，失败返回可读提示不抛异常）。
     /// 超过 <see cref="MaxWriteChars"/> 时截断——超长内容会让部分剪贴板实现卡住。
     /// </summary>
-    public static ClipboardWriteResult TryWrite(string? text)
+    public static ClipboardWriteResult TryWrite(string? text) => TryWriteAsync(text).GetAwaiter().GetResult();
+
+    /// <summary>异步把文本写入系统剪贴板；非 Windows 外部命令走真正异步等待。</summary>
+    public static async Task<ClipboardWriteResult> TryWriteAsync(string? text, CancellationToken cancellationToken = default)
     {
         if (string.IsNullOrEmpty(text))
             return new ClipboardWriteResult(false, "没有可复制的文本。");
@@ -141,7 +148,8 @@ public static class ClipboardText
         var failures = new List<string>();
         foreach (var provider in WriteProvidersFor(OperatingSystem.IsMacOS()))
         {
-            var error = WriteViaProcess(provider, payload);
+            cancellationToken.ThrowIfCancellationRequested();
+            var error = await WriteViaProcessAsync(provider, payload, cancellationToken).ConfigureAwait(false);
             if (error is null)
                 return new ClipboardWriteResult(true, "已复制到剪贴板。");
             failures.Add($"{provider.Label}：{error}");
@@ -310,7 +318,8 @@ public static class ClipboardText
     // 非 Windows：外部命令
     // ------------------------------------------------------------------
 
-    private static (string? Text, string? Error) ReadViaProcess(ClipboardProvider provider)
+    private static async Task<(string? Text, string? Error)> ReadViaProcessAsync(
+        ClipboardProvider provider, CancellationToken cancellationToken)
     {
         try
         {
@@ -332,14 +341,25 @@ public static class ClipboardText
 
             var stdout = proc.StandardOutput.ReadToEndAsync();
             var stderr = proc.StandardError.ReadToEndAsync();
-            if (!proc.WaitForExit(TimeoutMs))
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            cts.CancelAfter(TimeoutMs);
+            try
             {
+                await proc.WaitForExitAsync(cts.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                if (cancellationToken.IsCancellationRequested)
+                    throw;
                 try { proc.Kill(entireProcessTree: true); } catch { }
+                // 杀进程后等管道结束（给一小段上限），别让读任务悬空
+                await Task.WhenAny(Task.WhenAll(stdout, stderr), Task.Delay(500)).ConfigureAwait(false);
                 return (null, $"超时（>{TimeoutMs}ms）");
             }
-            var text = stdout.GetAwaiter().GetResult();
+
+            var text = await AwaitOrEmptyAsync(stdout).ConfigureAwait(false);
             if (!string.IsNullOrEmpty(text)) return (text, null);
-            var err = stderr.GetAwaiter().GetResult().Trim();
+            var err = (await AwaitOrEmptyAsync(stderr).ConfigureAwait(false)).Trim();
             return (null, err.Length > 0 ? err : null);
         }
         catch (System.ComponentModel.Win32Exception)
@@ -356,7 +376,8 @@ public static class ClipboardText
     /// 通过外部命令写入剪贴板。wl-copy / xclip 默认 fork 后常驻持有选区（进程不退出），
     /// 因此短暂等待后仍在运行按成功处理；已退出的按退出码与 stderr 判失败。
     /// </summary>
-    private static string? WriteViaProcess(ClipboardProvider provider, string text)
+    private static async Task<string?> WriteViaProcessAsync(
+        ClipboardProvider provider, string text, CancellationToken cancellationToken)
     {
         try
         {
@@ -378,7 +399,7 @@ public static class ClipboardText
             var stderr = proc.StandardError.ReadToEndAsync();
             try
             {
-                proc.StandardInput.Write(text);
+                await proc.StandardInput.WriteAsync(text).ConfigureAwait(false);
                 proc.StandardInput.Close();
             }
             catch (Exception ex)
@@ -387,13 +408,22 @@ public static class ClipboardText
             }
 
             // fork 型实现（wl-copy / xclip）常驻后台持有选区：等一小会儿仍在运行即视为成功。
-            if (!proc.WaitForExit(800))
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            cts.CancelAfter(800);
+            try
+            {
+                await proc.WaitForExitAsync(cts.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                if (cancellationToken.IsCancellationRequested)
+                    throw;
+                // 仍在运行：fork 型实现视为成功；stderr 读任务随进程退出自然完成，不阻塞等待
                 return null;
+            }
             if (proc.ExitCode == 0) return null;
 
-            string err;
-            try { err = stderr.GetAwaiter().GetResult().Trim(); }
-            catch { err = ""; }
+            var err = (await AwaitOrEmptyAsync(stderr).ConfigureAwait(false)).Trim();
             return err.Length > 0 ? err : $"退出码 {proc.ExitCode}";
         }
         catch (System.ComponentModel.Win32Exception)
@@ -404,5 +434,11 @@ public static class ClipboardText
         {
             return ex.Message;
         }
+    }
+
+    private static async Task<string> AwaitOrEmptyAsync(Task<string> task)
+    {
+        try { return await task.ConfigureAwait(false); }
+        catch { return ""; }
     }
 }

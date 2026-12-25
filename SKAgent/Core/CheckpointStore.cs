@@ -2,6 +2,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 
 namespace SKAgent.Core;
 
@@ -47,6 +48,8 @@ public sealed class CheckpointStore
     private static readonly UTF8Encoding Utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
 
     private readonly object _gate = new();
+    /// <summary>磁盘 IO 锁：串行化 journal 追加 / blob 写入 / 读取，避免锁内 IO 阻塞纯内存读取。</summary>
+    private readonly object _ioGate = new();
     private int _turn;
 
     /// <summary>检查点根目录（会话级）。</summary>
@@ -97,24 +100,25 @@ public sealed class CheckpointStore
     /// <summary>开始新的一轮：追加轮次标记并返回轮次号。持久化失败时仍返回递增的内存轮次号。</summary>
     public int StartTurn()
     {
-        lock (_gate)
+        int turn;
+        lock (_ioGate)
         {
-            _turn++;
+            lock (_gate) turn = ++_turn;
             try
             {
-                AppendLine(new Dictionary<string, object?>
+                AppendLine(new JsonObject
                 {
                     ["type"] = "turn",
-                    ["turn"] = _turn,
+                    ["turn"] = turn,
                     ["at"] = DateTime.Now.ToString("O"),
                 });
             }
             catch (Exception ex)
             {
-                LastError = $"写入轮次标记失败: {ex.Message}";
+                lock (_gate) LastError = $"写入轮次标记失败: {ex.Message}";
             }
-            return _turn;
         }
+        return turn;
     }
 
     /// <summary>
@@ -125,7 +129,8 @@ public sealed class CheckpointStore
     {
         ArgumentNullException.ThrowIfNull(entry);
 
-        lock (_gate)
+        // 磁盘 IO 统一走 _ioGate（不与纯内存读取互斥）
+        lock (_ioGate)
         {
             try
             {
@@ -135,10 +140,10 @@ public sealed class CheckpointStore
                     blobHash = Convert.ToHexString(SHA256.HashData(bytes));
                     var blobPath = Path.Combine(BlobsDir, blobHash + ".bin");
                     if (!File.Exists(blobPath))
-                        File.WriteAllBytes(blobPath, bytes);
+                        AtomicFile.WriteAllBytes(blobPath, bytes);
                 }
 
-                AppendLine(new Dictionary<string, object?>
+                AppendLine(new JsonObject
                 {
                     ["type"] = "change",
                     ["seq"] = entry.Id,
@@ -154,7 +159,7 @@ public sealed class CheckpointStore
             }
             catch (Exception ex)
             {
-                LastError = $"写入检查点失败: {ex.Message}";
+                lock (_gate) LastError = $"写入检查点失败: {ex.Message}";
             }
         }
     }
@@ -162,12 +167,12 @@ public sealed class CheckpointStore
     /// <summary>列出轮次（按轮次升序，含该轮的文件改动数）。</summary>
     public IReadOnlyList<CheckpointTurn> ListTurns()
     {
-        lock (_gate)
+        lock (_ioGate)
         {
             try { return LoadTurns(); }
             catch (Exception ex)
             {
-                LastError = $"读取检查点失败: {ex.Message}";
+                lock (_gate) LastError = $"读取检查点失败: {ex.Message}";
                 return [];
             }
         }
@@ -175,7 +180,7 @@ public sealed class CheckpointStore
 
     /// <summary>
     /// 把最近 <paramref name="turns"/> 轮的代码改动整体还原。
-    /// <paramref name="force"/> 为 false 时，文件在 Agent 改动后又被修改过则跳过该文件。
+    /// <paramref name="force"/> 为 false 时，文件在代理改动后又被修改过则跳过该文件。
     /// </summary>
     public CheckpointOutcome RewindCode(int turns = 1, bool force = false)
     {
@@ -183,17 +188,21 @@ public sealed class CheckpointStore
         var restored = 0;
         var targetTurn = 0;
 
-        lock (_gate)
+        // 整个回退过程持有 _ioGate：回退期间不允许并发的 journal 追加/文件改动记录插进来
+        lock (_ioGate)
         {
+            int currentTurn;
+            lock (_gate) currentTurn = _turn;
+
             List<CheckpointEntry> all;
             try { all = LoadEntries(); }
             catch (Exception ex)
             {
-                return new CheckpointOutcome(0, _turn, [$"读取检查点失败: {ex.Message}"]);
+                return new CheckpointOutcome(0, currentTurn, [$"读取检查点失败: {ex.Message}"]);
             }
 
             var count = Math.Clamp(turns <= 0 ? 1 : turns, 1, 500);
-            targetTurn = Math.Max(0, _turn - count);
+            targetTurn = Math.Max(0, currentTurn - count);
             var range = all.Where(e => e.Turn > targetTurn).ToList();
             if (range.Count == 0)
                 return new CheckpointOutcome(0, targetTurn, [$"最近 {count} 轮没有代码改动可回退。"]);
@@ -220,7 +229,7 @@ public sealed class CheckpointStore
                     {
                         details.Add(current is null
                             ? $"跳过 {first.RelPath}：文件已被删除或移动，无法还原"
-                            : $"跳过 {first.RelPath}：文件在 Agent 改动后又被修改过（如需强制覆盖请加 --force）");
+                            : $"跳过 {first.RelPath}：文件在代理改动后又被修改过（如需强制覆盖请加 --force）");
                         continue;
                     }
                 }
@@ -260,9 +269,9 @@ public sealed class CheckpointStore
         byte[]? BeforeBytes,
         string? AfterHash);
 
-    private void AppendLine(Dictionary<string, object?> payload)
+    private void AppendLine(JsonObject payload)
     {
-        var line = JsonSerializer.Serialize(payload, JsonOptions);
+        var line = payload.ToJsonString(JsonOptions);
         File.AppendAllText(JournalPath, line + "\n", Utf8NoBom);
     }
 
@@ -388,7 +397,7 @@ public sealed class CheckpointStore
         var dir = Path.GetDirectoryName(entry.FullPath);
         if (!string.IsNullOrEmpty(dir))
             Directory.CreateDirectory(dir);
-        File.WriteAllBytes(entry.FullPath, entry.BeforeBytes ?? []);
+        AtomicFile.WriteAllBytes(entry.FullPath, entry.BeforeBytes ?? []);
     }
 
     private static string? TryHashFile(string fullPath)

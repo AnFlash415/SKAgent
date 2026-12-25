@@ -16,8 +16,13 @@ public static class ContextReport
     /// <summary>一个分类分段：名称 + 估算单位 + 可选说明（如「18 个函数」）。</summary>
     public sealed record Segment(string Name, long Units, string Detail = "");
 
-    /// <summary>分类明细快照。<see cref="Limit"/> 为 0 表示未设阈值。</summary>
-    public sealed record Report(IReadOnlyList<Segment> Segments, long Limit, int Messages)
+    /// <summary>
+    /// 分类明细快照。<see cref="Limit"/> 为 0 表示未设阈值。
+    /// <paramref name="Calibrated"/> 为真表示各分段已按网关真实 <c>prompt_tokens</c> 折算成 token，
+    /// 与 <see cref="Limit"/> 同口径（<c>MaxContextTokens</c> 是 token 阈值）；为假时是原始估算单位，
+    /// 合计百分比没有「是否该压缩」的含义，只是相对份额。
+    /// </summary>
+    public sealed record Report(IReadOnlyList<Segment> Segments, long Limit, int Messages, bool Calibrated = false)
     {
         /// <summary>已用总量（各分段之和）。</summary>
         public long Used => Segments.Sum(s => s.Units);
@@ -45,8 +50,19 @@ public static class ContextReport
     }
 
     /// <summary>
-    /// 渲染完整明细（带边框）。分段顺序由调用方决定（建议按用量从大到小）。
+    /// 渲染完整明细。分段顺序由调用方决定（建议按用量从大到小）。
     /// 中文名称按显示宽度对齐（CJK 记 2 列），避免终端里参差不齐。
+    ///
+    /// 形如（与「我理解的任务」同一套缩进树，不画边框）：
+    /// <code>
+    /// * 上下文用量（估算单位，按字符量粗略折算）
+    ///   - 系统提示     1,234  ███████░░░░  35.0%
+    ///   - 对话消息     2,000  ████████████  56.7%
+    ///   - 合计         3,234  ████████████  100.0%
+    ///   - 剩余空间     6,766  ░░░░░░░░░░░░  67.7%
+    /// </code>
+    /// 旧版画 <c>┌ ─ ┐</c> / <c>│</c> / <c>└ ┘</c>：右边框是纯装饰还占两列，
+    /// <c>│ ─</c> 又是 East-Asian Ambiguous，中文终端可能按双列渲染。
     /// </summary>
     public static string Format(Report report, int barWidth = 18)
     {
@@ -59,8 +75,11 @@ public static class ContextReport
         // 显式用 \n：输出会进管道/日志，不该因平台不同变成 CRLF（E2E 也按行断言）
         void Line(string text) => sb.Append(text).Append('\n');
 
-        Line("  上下文用量（估算单位，按字符量粗略折算）");
-        Line("  ┌────────────────────────────────────────────────────────────");
+        // 标题必须说清口径：校准后的数可以直接跟阈值比；没校准过的是原始估算单位，
+        // 只能看分类占比，不能拿来判断「是否超限」。
+        Line(CommandOutput.Head(report.Calibrated
+            ? "上下文用量（已按网关真实 prompt_tokens 校准，token）"
+            : "上下文用量（估算单位，按字符量粗略折算；尚无真实用量样本，未校准）"));
 
         foreach (var seg in segments)
         {
@@ -69,29 +88,27 @@ public static class ContextReport
             var bar = Bar(seg.Units, report.Used, barWidth);
             var pct = PercentOf(seg.Units, report.Used);
             var detail = seg.Detail.Length > 0 ? $"  {seg.Detail}" : "";
-            Line($"  │ {name} {units}  {bar}  {pct,6}{detail}");
+            Line($"  - {name} {units}  {bar}  {pct,6}{detail}");
         }
 
-        Line("  ├────────────────────────────────────────────────────────────");
         var usedText = report.Used.ToString("N0", CultureInfo.InvariantCulture).PadLeft(9);
         Line(report.Limit > 0
-            ? $"  │ {PadRightDisplay("合计", nameWidth)} {usedText}  {Bar(report.Used, report.Limit, barWidth)}  {PercentOf(report.Used, report.Limit),6}"
-            : $"  │ {PadRightDisplay("合计", nameWidth)} {usedText}  {new string('░', barWidth)}  （未设阈值）");
+            ? $"  - {PadRightDisplay("合计", nameWidth)} {usedText}  {Bar(report.Used, report.Limit, barWidth)}  {PercentOf(report.Used, report.Limit),6}"
+            : $"  - {PadRightDisplay("合计", nameWidth)} {usedText}  {new string('░', barWidth)}  （未设阈值）");
 
         if (report.Limit > 0)
         {
             var freeText = report.Free.ToString("N0", CultureInfo.InvariantCulture).PadLeft(9);
-            var freePct = report.Limit > 0 ? report.Free * 100.0 / report.Limit : 0;
-            Line($"  │ {PadRightDisplay("剩余空间", nameWidth)} {freeText}  {Bar(report.Free, report.Limit, barWidth)}  {freePct.ToString("0.0", CultureInfo.InvariantCulture),5}%");
-            Line($"  │ 上限 {report.Limit.ToString("N0", CultureInfo.InvariantCulture)} 单位，历史 {report.Messages} 条");
+            var freePct = report.Free * 100.0 / report.Limit;
+            Line($"  - {PadRightDisplay("剩余空间", nameWidth)} {freeText}  {Bar(report.Free, report.Limit, barWidth)}  {freePct.ToString("0.0", CultureInfo.InvariantCulture),5}%");
+            Line($"  - 上限 {report.Limit.ToString("N0", CultureInfo.InvariantCulture)} {(report.Calibrated ? "token" : "单位")}，历史 {report.Messages} 条");
         }
         else
         {
-            Line($"  │ 未设阈值（MaxContextTokens=0，不会自动压缩），历史 {report.Messages} 条");
+            Line($"  - 未设阈值（MaxContextTokens=0，不会自动压缩），历史 {report.Messages} 条");
         }
 
-        sb.Append("  └────────────────────────────────────────────────────────────");
-        return sb.ToString();
+        return sb.ToString().TrimEnd('\n');
     }
 
     private static string PercentOf(long units, long total)
@@ -100,34 +117,12 @@ public static class ContextReport
         return (units * 100.0 / total).ToString("0.0", CultureInfo.InvariantCulture) + "%";
     }
 
-    /// <summary>终端显示宽度：CJK / 全角字符占 2 列，其余 1 列。</summary>
-    internal static int DisplayWidth(string? text)
-    {
-        var width = 0;
-        foreach (var ch in text ?? "")
-            width += IsWide(ch) ? 2 : 1;
-        return width;
-    }
+    /// <summary>终端显示宽度：CJK / 全角字符占 2 列，其余 1 列。转发 <see cref="TextWidth"/>。</summary>
+    internal static int DisplayWidth(string? text) => TextWidth.Of(text);
 
-    /// <summary>按显示宽度右补空格（中文多占一列时补得更少）。</summary>
-    internal static string PadRightDisplay(string? text, int width)
-    {
-        var value = text ?? "";
-        var pad = width - DisplayWidth(value);
-        return pad > 0 ? value + new string(' ', pad) : value;
-    }
+    /// <summary>按显示宽度右补空格（中文多占一列时补得更少）。转发 <see cref="TextWidth"/>。</summary>
+    internal static string PadRightDisplay(string? text, int width) => TextWidth.Pad(text, width);
 
-    /// <summary>是否为宽字符（CJK 汉字、全角标点、假名、韩文等）。</summary>
-    internal static bool IsWide(char ch)
-        => ch is >= '\u1100' and <= '\u115F'   // 谚文字母
-            or >= '\u2E80' and <= '\u303E'     // CJK 部首 / 标点
-            or >= '\u3041' and <= '\u33FF'     // 假名 / CJK 兼容
-            or >= '\u3400' and <= '\u4DBF'     // CJK 扩展 A
-            or >= '\u4E00' and <= '\u9FFF'     // CJK 基本区
-            or >= '\uA000' and <= '\uA4CF'     // 彝文
-            or >= '\uAC00' and <= '\uD7A3'     // 韩文音节
-            or >= '\uF900' and <= '\uFAFF'     // CJK 兼容汉字
-            or >= '\uFE30' and <= '\uFE6F'     // CJK 兼容标点
-            or >= '\uFF00' and <= '\uFF60'     // 全角 ASCII
-            or >= '\uFFE0' and <= '\uFFE6';    // 全角符号
+    /// <summary>是否为宽字符（CJK 汉字、全角标点、假名、韩文等）。转发 <see cref="TextWidth"/>。</summary>
+    internal static bool IsWide(char ch) => TextWidth.IsWide(ch);
 }

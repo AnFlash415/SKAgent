@@ -1,0 +1,26 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    工具注册源生成器：为每个带 [Tool] 方法的类生成工具描述符（Schema 常量 + 无反射的绑定 / 调用代码），
+    以及 [ToolContract] 契约表。SKAgent 与 E2ETest 都以 Analyzer 方式引用（E2ETest 直接编入 SKAgent 源文件，
+    同样需要生成）。Roslyn 组件只能是 netstandard2.0。
+  -->
+  <PropertyGroup>
+    <TargetFramework>netstandard2.0</TargetFramework>
+    <IsRoslynComponent>true</IsRoslynComponent>
+    <EnforceExtendedAnalyzerRules>true</EnforceExtendedAnalyzerRules>
+    <!-- 生成器跑在编译器进程里，不需要也不应该带出依赖 -->
+    <IncludeBuildOutput>false</IncludeBuildOutput>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.CodeAnalysis.CSharp" Version="4.8.0" PrivateAssets="all" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- 诊断发布记录（RS2008 要求）：新增诊断写进 Unshipped -->
+    <AdditionalFiles Include="AnalyzerReleases.Shipped.md" />
+    <AdditionalFiles Include="AnalyzerReleases.Unshipped.md" />
+  </ItemGroup>
+
+</Project>

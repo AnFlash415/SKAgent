@@ -1,5 +1,7 @@
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
+using SKAgent.Llm;
 
 namespace SKAgent.Core;
 
@@ -22,7 +24,7 @@ namespace SKAgent.Core;
 ///   - turn/end        : { role, ts, turn, outcome, replyChars, steps }
 ///   - step/start      : { role, ts, turn, step }
 ///   - step/end        : { role, ts, turn, step, toolCalls }
-///   - request/header  : { role, ts, turn, step, attempt, model, messages, estimatedTokens, maxTokens, streaming }
+///   - request/header  : { role, ts, turn, step, attempt, model, messages, estimatedTokens, maxTokens, streaming, calibratedTokens? }
 ///   - assistant/attempt: { role, ts, turn, step, attempt, outcome, latencyMs, contentChars, toolCalls, error? }
 ///   - deliverables/presented: { role, ts, turn, files:[{path, description}] }   （present 声明的交付物）
 ///   - workspace/changes: { role, ts, turn, files:[{path, action, added, removed, deleted}], added, removed }
@@ -57,6 +59,7 @@ public sealed class SessionStore
         "deliverables/presented", "workspace/changes", "session/title",
         "job/registered", "job/settled", "goal/change", "goal/round",
         "workflow/run-start", "workflow/node-start", "workflow/node-end", "workflow/run-end",
+        "compaction",
     };
 
     /// <summary>判断一行记录的 role 是否属于文件级元数据（header/事件脊柱）。解析失败按非元数据处理。</summary>
@@ -122,9 +125,21 @@ public sealed class SessionStore
     /// <summary>单条记录的统一字段名。</summary>
     private static readonly JsonSerializerOptions JsonOpts = new() { WriteIndented = false };
 
+    /// <summary>
+    /// 会话文件写入编码：UTF-8 <b>不带 BOM</b>。<see cref="Encoding.UTF8"/> 在**新建文件**时会写入
+    /// <c>EF BB BF</c>，而 JSONL 的首行必须是可以直接解析的纯 JSON——带 BOM 后 Python 的
+    /// <c>json.loads</c> 直接抛 <c>Unexpected UTF-8 BOM</c>、<c>jq</c> 也解析失败，会话文件就无法被
+    /// 外部工具链读取（Claude Code 的 .jsonl 同样没有 BOM）。读侧不受影响：
+    /// <c>StreamReader</c>/<c>File.ReadLines</c> 默认会识别并剥掉 BOM，所以旧文件仍可正常续聊。
+    /// </summary>
+    private static readonly Encoding NoBomUtf8 = new UTF8Encoding(false);
+
     private readonly string _sessionsDir;
     private string _activeFile;
     private readonly object _lock = new();
+    // 磁盘 IO 锁：串行化「追加一行」与「整份重写」的落盘顺序（追加不能插进 TrimTrailing 的重写里），
+    // 与 _lock（只保护 _headerEnsuredFile 这类内存状态）分开，热路径的锁临界区只有一次比较。
+    private readonly object _ioGate = new();
 
     /// <summary>
     /// 旧版本存放会话的目录（<c>bin/&lt;配置&gt;/*/Sessions</c>）。会话迁到用户级状态目录后，
@@ -177,11 +192,18 @@ public sealed class SessionStore
     /// <param name="legacyDirs">
     /// 旧版本存放会话的目录（供跨构建查找兜底）；null = 从当前运行目录推导 <c>bin/**/Sessions</c>。
     /// </param>
+    /// <param name="workingRoot">
+    /// 本次运行的**绝对**工作目录，写进文件头（<c>cwd</c>）。会话日志因此能自证「在哪跑的」——
+    /// 实测会话 20261211-110721 结束时用户问「为什么没在我指定的文件夹里开发」，
+    /// 而文件头只有版本号：程序、用户、复盘者三方都拿不到这个坐标，只能靠状态目录反推。
+    /// 旧 v0 文件不补写；续聊既有会话时沿用原头（它记录的是那次运行的位置）。
+    /// </param>
     public SessionStore(string sessionsRoot, string? resumeId = null, bool fork = false, bool persist = true,
-        IReadOnlyList<string>? legacyDirs = null)
+        IReadOnlyList<string>? legacyDirs = null, string? workingRoot = null)
     {
         _sessionsDir = sessionsRoot ?? throw new ArgumentNullException(nameof(sessionsRoot));
         PersistEnabled = persist;
+        _workingRoot = string.IsNullOrWhiteSpace(workingRoot) ? null : workingRoot;
         // --no-session-persistence 连目录都不建：不落盘就该真正零痕迹（此前会留下空 Sessions/）
         if (persist) Directory.CreateDirectory(_sessionsDir);
 
@@ -514,30 +536,53 @@ public sealed class SessionStore
     // 写入
     // ------------------------------------------------------------------
 
-    /// <summary>向当前会话追加一行（线程安全）。新文件首次写入前自动补 <c>header</c> 行。</summary>
-    public void AppendLine(object record)
+    /// <summary>
+    /// 向当前会话追加一行（线程安全）。新文件首次写入前自动补 <c>header</c> 行。
+    /// 记录用 <see cref="JsonObject"/> 拼（AOT 下不能反射序列化匿名对象）：键按写入顺序输出，
+    /// null 写 <c>null</c>，DateTime 与序列化器同格式——与原先匿名对象的输出逐字节一致，旧会话照常可读。
+    /// </summary>
+    public void AppendLine(JsonObject record)
     {
         if (!PersistEnabled) return;   // --no-session-persistence：写得再多也不落盘
-        var json = JsonSerializer.Serialize(record, JsonOpts);
-        lock (_lock)
+        var json = record.ToJsonString(JsonOpts);
+        lock (_ioGate)
         {
-            EnsureHeaderLocked();
-            File.AppendAllText(_activeFile, json + Environment.NewLine, Encoding.UTF8);
+            var file = _activeFile;
+            if (!HeaderEnsured(file)) EnsureHeader(file);
+            File.AppendAllText(file, json + Environment.NewLine, NoBomUtf8);
         }
     }
 
+    private bool HeaderEnsured(string file)
+    {
+        lock (_lock) return string.Equals(_headerEnsuredFile, file, StringComparison.Ordinal);
+    }
+
     /// <summary>
-    /// 惰性写文件头：仅当目标文件不存在或为空时写一条 <c>{"role":"header","version":1}</c>。
+    /// 惰性写文件头：仅当目标文件不存在或为空时写一条
+    /// <c>{"role":"header","version":1,"ts":…,"cwd":"…"}</c>。
     /// 旧会话（v0，已有内容但没有 header）**不补写、不重写**，保持原样继续可读。
     /// </summary>
-    private void EnsureHeaderLocked()
+    /// <summary>写文件头（调用方须持有 _ioGate；快照 _activeFile，避免中途换会话写错文件）。</summary>
+    private void EnsureHeader(string file)
     {
+        // 每条记录都会走到这里；同一文件确认过非空后就不再查文件系统（原先每行一次 Exists + FileInfo）。
+        // 切换会话时 _activeFile 变了自然失效；TrimTrailing 可能把文件清空，会主动作废。
+        if (HeaderEnsured(file)) return;
         try
         {
-            if (File.Exists(_activeFile) && new FileInfo(_activeFile).Length > 0) return;
-            var json = JsonSerializer.Serialize(
-                new { role = "header", version = CurrentVersion, ts = DateTime.Now }, JsonOpts);
-            File.AppendAllText(_activeFile, json + Environment.NewLine, Encoding.UTF8);
+            if (!File.Exists(file) || new FileInfo(file).Length == 0)
+            {
+                var header = new JsonObject
+                {
+                    ["role"] = "header", ["version"] = CurrentVersion, ["ts"] = DateTime.Now,
+                };
+                // 绝对工作目录：会话文件据此自证运行位置（旧文件没有这一项，读取侧不依赖它）。
+                if (_workingRoot is not null)
+                    header["cwd"] = _workingRoot;
+                File.AppendAllText(file, header.ToJsonString(JsonOpts) + Environment.NewLine, NoBomUtf8);
+            }
+            lock (_lock) _headerEnsuredFile = file;
         }
         catch
         {
@@ -545,13 +590,19 @@ public sealed class SessionStore
         }
     }
 
+    /// <summary>本次运行的绝对工作目录（写进文件头 <c>cwd</c>）；未提供时为 null。</summary>
+    private readonly string? _workingRoot;
+
+    /// <summary>已确认带文件头（或为不补头的旧版非空文件）的会话文件；null = 需重新检查。</summary>
+    private string? _headerEnsuredFile;
+
     /// <summary>
     /// 追加用户消息。新会话的第一条用户消息会顺带写一条 <c>session/title</c> 事件
     /// （首条消息压成 ≤30 字），供 <c>/sessions</c>、<c>/resume</c> 选择器与状态栏 <c>{session}</c> 统一展示。
     /// </summary>
     public void AppendUser(string content)
     {
-        AppendLine(new { role = "user", ts = DateTime.Now, content });
+        AppendLine(new JsonObject { ["role"] = "user", ["ts"] = DateTime.Now, ["content"] = content });
         AppendTitleIfFirst(content);
     }
 
@@ -561,7 +612,7 @@ public sealed class SessionStore
         var title = MakeTitle(content);
         if (title.Length == 0) return;
         Title = title;
-        AppendLine(new { role = "session/title", ts = DateTime.Now, title });
+        AppendLine(new JsonObject { ["role"] = "session/title", ["ts"] = DateTime.Now, ["title"] = title });
     }
 
     /// <summary>切换会话后重置标题状态并立即从目标文件恢复。</summary>
@@ -691,7 +742,8 @@ public sealed class SessionStore
         Title = derived.Length == 0 ? null : derived;
     }
 
-    public void AppendSystem(string content) => AppendLine(new { role = "system", ts = DateTime.Now, content });
+    public void AppendSystem(string content)
+        => AppendLine(new JsonObject { ["role"] = "system", ["ts"] = DateTime.Now, ["content"] = content });
     /// <summary>
     /// 追加一条助手消息。<paramref name="partial"/> 表示这条不是本轮最终结论，而是工具调用前的
     /// **过程说明**（"我先看一下目录"）——它同样要落盘（<c>/resume</c>/<c>/export</c>/<c>/search</c>
@@ -699,9 +751,11 @@ public sealed class SessionStore
     /// 非 partial 的行保持原有形状不变（旧会话文件与新文件格式一致）。
     /// </summary>
     public void AppendAssistant(string content, bool partial = false)
-        => AppendLine(partial
-            ? new { role = "assistant", ts = DateTime.Now, content, partial = true }
-            : new { role = "assistant", ts = DateTime.Now, content });
+    {
+        var record = new JsonObject { ["role"] = "assistant", ["ts"] = DateTime.Now, ["content"] = content };
+        if (partial) record["partial"] = true;
+        AppendLine(record);
+    }
 
     /// <summary>
     /// 追加一条模型用量记录（每个模型一轮一条）。供 <c>/usage</c> 跨会话统计——
@@ -710,42 +764,103 @@ public sealed class SessionStore
     public void AppendUsage(string model, TokenUsage usage)
     {
         if (usage.Requests == 0) return;
-        AppendLine(new
+        AppendLine(new JsonObject
         {
-            role = "usage",
-            ts = DateTime.Now,
-            model,
-            prompt = usage.PromptTokens,
-            completion = usage.CompletionTokens,
-            cached = usage.CachedTokens,
-            reasoning = usage.ReasoningTokens,
-            requests = usage.Requests,
+            ["role"] = "usage",
+            ["ts"] = DateTime.Now,
+            ["model"] = model,
+            ["prompt"] = usage.PromptTokens,
+            ["completion"] = usage.CompletionTokens,
+            ["cached"] = usage.CachedTokens,
+            ["reasoning"] = usage.ReasoningTokens,
+            ["requests"] = usage.Requests,
         });
     }
 
-    public void AppendToolCall(string plugin, string function, object? arguments) =>
-        AppendLine(new { role = "tool_call", ts = DateTime.Now, plugin, function, arguments });
+    /// <summary>
+    /// 追加一条提醒命中记录（一轮一条，只含本轮有增量的提醒）。供 <c>/stats</c> 跨会话统计——
+    /// 与 <c>usage</c> 一样是旁路数据，不参与对话重建（重放时走 switch 默认分支忽略）。
+    /// 用对象而不是字符串数组：将来要加「被关闭挡掉的次数」等字段时不用改解析。
+    /// </summary>
+    public void AppendNudgeHits(IReadOnlyDictionary<string, int> hits)
+    {
+        if (hits.Count == 0) return;
+        var counts = new JsonObject();
+        foreach (var (name, count) in hits)
+            if (count > 0) counts[name] = count;
+        AppendLine(new JsonObject { ["role"] = "nudge", ["ts"] = DateTime.Now, ["hits"] = counts });
+    }
+
+    /// <summary>记录模型请求的工具调用。参数按模型给出的键序写成对象（null 参数集写 <c>null</c>）。</summary>
+    public void AppendToolCall(string plugin, string function, ToolArguments? arguments) =>
+        AppendLine(new JsonObject
+        {
+            ["role"] = "tool_call", ["ts"] = DateTime.Now, ["plugin"] = plugin, ["function"] = function,
+            ["arguments"] = AppJson.ToNode(arguments),
+        });
 
     public void AppendToolResult(string plugin, string function, string? result, bool isError = false) =>
-        AppendLine(new { role = "tool_result", ts = DateTime.Now, plugin, function, result, isError });
+        AppendLine(new JsonObject
+        {
+            ["role"] = "tool_result", ["ts"] = DateTime.Now, ["plugin"] = plugin, ["function"] = function,
+            ["result"] = result, ["isError"] = isError,
+        });
 
     /// <summary>
     /// 记录任务清单快照。续聊时据此恢复编排：清单本来只在插件内存里，
     /// 长任务（前两步就可能几百行）重开后续不上，模型只剩「调用过哪些工具」。
     /// 空数组表示「已清空」，恢复时同样生效（不能让它退回上一版清单）。
     /// </summary>
-    public void AppendTodo(IReadOnlyList<Plugins.TodoPlugin.TodoItem> items) =>
-        AppendLine(new
+    public void AppendTodo(IReadOnlyList<Plugins.TodoPlugin.TodoItem> items)
+    {
+        var array = new JsonArray();
+        foreach (var i in items)
+            array.Add((JsonNode)new JsonObject { ["content"] = i.Content, ["status"] = i.Status });
+        AppendLine(new JsonObject { ["role"] = "todo", ["ts"] = DateTime.Now, ["items"] = array });
+    }
+
+    /// <summary>
+    /// 记录用户已确认的一条决策（clarify / ask_questions 的答案）。用独立 role（不是 meta）：
+    /// 摘要是模型的产物、会随压缩改写，而「用户拍板了什么」必须是不可改写的原始事实。
+    /// 续聊 / /rewind 由 <see cref="DecisionLog.ParseFromLines"/> 回放恢复。
+    /// </summary>
+    public void AppendDecision(string question, string answer, IReadOnlyList<string>? supersedes = null)
+    {
+        // supersedes 只在新版、且确有其事时才写：旧会话行没有这个键，回放时按「没有取代」处理。
+        var line = new JsonObject
         {
-            role = "todo",
-            ts = DateTime.Now,
-            items = items.Select(i => new { content = i.Content, status = i.Status }).ToArray(),
+            ["role"] = "decision", ["ts"] = DateTime.Now, ["question"] = question, ["answer"] = answer,
+        };
+        if (supersedes is { Count: > 0 })
+        {
+            var array = new JsonArray();
+            // 显式走 JsonNode 隐式转换（JsonValue 非泛型重载）；泛型 Add<T> 在 AOT/裁剪下有告警
+            foreach (var q in supersedes) array.Add((JsonNode)q);
+            line["supersedes"] = array;
+        }
+        AppendLine(line);
+    }
+
+    /// <summary>
+    /// 记录执行计划（<c>show_intent</c> 展示时即记，<paramref name="confirmed"/> 标明用户是否真的点过头）。
+    /// 与 decision 同一个理由用独立 role：计划正文不能只存在于会被摘要改写的模型正文里，
+    /// 续聊 / /rewind 由 <see cref="DecisionLog.ParsePlanFromLines"/> 回放恢复。
+    /// </summary>
+    public void AppendPlan(string understanding, string plan, string? objective = null, bool confirmed = true) =>
+        AppendLine(new JsonObject
+        {
+            ["role"] = "plan", ["ts"] = DateTime.Now,
+            // objective 只有新版才写：旧会话行没有这个键，回放时退回 understanding（旧语义下它就是目标）。
+            ["objective"] = objective is { Length: > 0 } ? objective : null,
+            // status 同理：只在「展示即记录」时写，确认过的计划不带这个键（旧行也一样按已确认读）。
+            ["status"] = confirmed ? null : DecisionLog.UnconfirmedMarker,
+            ["understanding"] = understanding, ["plan"] = plan,
         });
 
     public void AppendMeta(string summary)
     {
         DebugLog.Write(DebugLog.Category.Session, $"摘要落盘 {summary?.Length ?? 0} 字符");
-        AppendLine(new { role = "meta", ts = DateTime.Now, summary });
+        AppendLine(new JsonObject { ["role"] = "meta", ["ts"] = DateTime.Now, ["summary"] = summary });
     }
 
     /// <summary>
@@ -753,7 +868,7 @@ public sealed class SessionStore
     /// User 消息，压缩摘要不会把它当成「用户最新指令」；导出/续聊复盘按「通知」渲染。
     /// </summary>
     public void AppendNotification(string content) =>
-        AppendLine(new { role = "notification", ts = DateTime.Now, content });
+        AppendLine(new JsonObject { ["role"] = "notification", ["ts"] = DateTime.Now, ["content"] = content });
 
     // ------------------------------------------------------------------
     // 事件脊柱（turn / step / request / attempt）
@@ -761,58 +876,121 @@ public sealed class SessionStore
     // ------------------------------------------------------------------
 
     public void AppendTurnStart(int turn, string model) =>
-        AppendLine(new { role = "turn/start", ts = DateTime.Now, turn, model });
+        AppendLine(new JsonObject { ["role"] = "turn/start", ["ts"] = DateTime.Now, ["turn"] = turn, ["model"] = model });
 
     public void AppendTurnEnd(int turn, string outcome, int replyChars, int steps) =>
-        AppendLine(new { role = "turn/end", ts = DateTime.Now, turn, outcome, replyChars, steps });
+        AppendLine(new JsonObject
+        {
+            ["role"] = "turn/end", ["ts"] = DateTime.Now, ["turn"] = turn, ["outcome"] = outcome,
+            ["replyChars"] = replyChars, ["steps"] = steps,
+        });
 
     public void AppendStepStart(int turn, int step) =>
-        AppendLine(new { role = "step/start", ts = DateTime.Now, turn, step });
+        AppendLine(new JsonObject { ["role"] = "step/start", ["ts"] = DateTime.Now, ["turn"] = turn, ["step"] = step });
 
     public void AppendStepEnd(int turn, int step, int toolCalls) =>
-        AppendLine(new { role = "step/end", ts = DateTime.Now, turn, step, toolCalls });
-
-    public void AppendRequestHeader(
-        int turn, int step, int attempt, string model, int messages, long estimatedTokens, int maxTokens, bool streaming) =>
-        AppendLine(new
+        AppendLine(new JsonObject
         {
-            role = "request/header", ts = DateTime.Now, turn, step, attempt, model,
-            messages, estimatedTokens, maxTokens, streaming,
+            ["role"] = "step/end", ["ts"] = DateTime.Now, ["turn"] = turn, ["step"] = step, ["toolCalls"] = toolCalls,
         });
+
+    /// <summary>
+    /// 记录一次压缩尝试（成功、跳过、失败都记）。<c>outcome</c> 是结论码：summarized / structural /
+    /// low-gain / no-safe-cut / hook-blocked / summary-error / summary-empty / negative-gain /
+    /// summary-error-&gt;structural 等；<c>modelRequested</c> 表示是否发过摘要请求。
+    /// 成功压缩另有 <c>meta</c> 行承载摘要正文，这里只记时序与收益，供复盘「时间花在哪」。
+    /// <para>
+    /// <c>error</c>：摘要请求失败的原因原文（异常类型 + 消息，见 <c>DescribeException</c>）。
+    /// 结论码只说「哪一档失败」，说明不了「为什么」——会话 20261117-162111 有一次
+    /// <c>summary-error-&gt;structural</c>（230,244 → 35,738 单位、38.5 秒），原因当时
+    /// 只写进 <c>--debug</c> 日志，而那次没开 debug，事后完全无从复盘。
+    /// 为空时不写这个字段（成功/跳过的行不该多出一列 null）。
+    /// </para>
+    /// <para>
+    /// 字段名刻意用 <c>error</c> 而不是 <c>reason</c>：后者已被「触发原因」（manual / mid-turn / auto）占用。
+    /// </para>
+    /// </summary>
+    public void AppendCompaction(
+        int turn, int step, string reason, string outcome, long durationMs,
+        long beforeUnits, long afterUnits, int messagesBefore, int messagesAfter,
+        bool structural, bool modelRequested, string? error = null)
+    {
+        var row = new JsonObject
+        {
+            ["role"] = "compaction", ["ts"] = DateTime.Now, ["turn"] = turn, ["step"] = step,
+            ["reason"] = reason, ["outcome"] = outcome, ["durationMs"] = durationMs,
+            ["beforeUnits"] = beforeUnits, ["afterUnits"] = afterUnits,
+            ["messagesBefore"] = messagesBefore, ["messagesAfter"] = messagesAfter,
+            ["structural"] = structural, ["modelRequested"] = modelRequested,
+        };
+        if (!string.IsNullOrWhiteSpace(error))
+            row["error"] = error.Length <= 200 ? error : error[..200] + "…";
+        AppendLine(row);
+    }
+
+    /// <summary>
+    /// 记一行请求头。<paramref name="estimatedTokens"/> 是**未校准**的原始估算单位
+    /// （逐条消息字符累加，历史口径），<paramref name="calibratedTokens"/> 是按网关真实
+    /// <c>prompt_tokens</c> 校准后、与 <see cref="AgentSettings.MaxContextTokens"/> 同口径的用量。
+    ///
+    /// 为什么要多记一个：压缩阈值比的是校准后的数，而复盘时只能看到估算值。实测会话
+    /// 20261125-142447 末步 estimatedTokens = 153,886、阈值 120,000——看起来像「超了却没压缩」，
+    /// 实际校准后约 86K，不压缩是正确的。只留一个数，事后每次都要重新推算才能判断。
+    /// 校准值只在有样本时才给（首步还没有真实用量），此时不写该字段。
+    /// </summary>
+    public void AppendRequestHeader(
+        int turn, int step, int attempt, string model, int messages, long estimatedTokens, int maxTokens, bool streaming,
+        long? calibratedTokens = null)
+    {
+        var row = new JsonObject
+        {
+            ["role"] = "request/header", ["ts"] = DateTime.Now, ["turn"] = turn, ["step"] = step,
+            ["attempt"] = attempt, ["model"] = model, ["messages"] = messages,
+            ["estimatedTokens"] = estimatedTokens, ["maxTokens"] = maxTokens, ["streaming"] = streaming,
+        };
+        if (calibratedTokens is { } calibrated)
+            row["calibratedTokens"] = calibrated;
+        AppendLine(row);
+    }
 
     public void AppendAttempt(
         int turn, int step, int attempt, string outcome, long latencyMs, int contentChars, int toolCalls, string? error = null) =>
-        AppendLine(new
+        AppendLine(new JsonObject
         {
-            role = "assistant/attempt", ts = DateTime.Now, turn, step, attempt, outcome,
-            latencyMs, contentChars, toolCalls, error,
+            ["role"] = "assistant/attempt", ["ts"] = DateTime.Now, ["turn"] = turn, ["step"] = step,
+            ["attempt"] = attempt, ["outcome"] = outcome, ["latencyMs"] = latencyMs,
+            ["contentChars"] = contentChars, ["toolCalls"] = toolCalls, ["error"] = error,
         });
 
     /// <summary>记录模型声明的交付物（deliverables/presented）。只存路径与描述，不复制文件内容。</summary>
-    public void AppendPresented(int turn, IReadOnlyList<(string Path, string Description)> files) =>
-        AppendLine(new
+    public void AppendPresented(int turn, IReadOnlyList<(string Path, string Description)> files)
+    {
+        var array = new JsonArray();
+        foreach (var f in files)
+            array.Add((JsonNode)new JsonObject { ["path"] = f.Path, ["description"] = f.Description });
+        AppendLine(new JsonObject
         {
-            role = "deliverables/presented",
-            ts = DateTime.Now,
-            turn,
-            files = files.Select(f => new { path = f.Path, description = f.Description }).ToArray(),
+            ["role"] = "deliverables/presented", ["ts"] = DateTime.Now, ["turn"] = turn, ["files"] = array,
         });
+    }
 
     /// <summary>
     /// 记录后台任务启动（job/registered）。registered 必须早于该任务的任何输出与结算记录，
     /// 这样「只读会话文件」也能重建任务的生命周期，而不是要靠工具调用时间戳猜。
     /// </summary>
     public void AppendJobRegistered(string jobId, int pid, string command, string logPath, DateTime startedAt) =>
-        AppendLine(new
+        AppendLine(new JsonObject
         {
-            role = "job/registered", ts = DateTime.Now, jobId, pid, command, logPath, startedAt,
+            ["role"] = "job/registered", ["ts"] = DateTime.Now, ["jobId"] = jobId, ["pid"] = pid,
+            ["command"] = command, ["logPath"] = logPath, ["startedAt"] = startedAt,
         });
 
     /// <summary>记录后台任务结算（job/settled，终态只写一次；durationMs 便于回看耗时）。</summary>
     public void AppendJobSettled(string jobId, int pid, string outcome, int? exitCode, long durationMs) =>
-        AppendLine(new
+        AppendLine(new JsonObject
         {
-            role = "job/settled", ts = DateTime.Now, jobId, pid, outcome, exitCode, durationMs,
+            ["role"] = "job/settled", ["ts"] = DateTime.Now, ["jobId"] = jobId, ["pid"] = pid,
+            ["outcome"] = outcome, ["exitCode"] = exitCode, ["durationMs"] = durationMs,
         });
 
     /// <summary>
@@ -820,35 +998,39 @@ public sealed class SessionStore
     /// clear 是墓碑事件（goal 为空，clearedId/clearedRevision 记录被清除的目标）。
     /// </summary>
     public void AppendGoalChange(GoalChangeEvent change) =>
-        AppendLine(new
+        AppendLine(new JsonObject
         {
-            role = "goal/change",
-            ts = DateTime.Now,
-            operation = change.Operation,
-            goal = change.Goal is null
+            ["role"] = "goal/change",
+            ["ts"] = DateTime.Now,
+            ["operation"] = change.Operation,
+            ["goal"] = change.Goal is not { } goal
                 ? null
-                : new
+                : new JsonObject
                 {
-                    id = change.Goal.Id,
-                    revision = change.Goal.Revision,
-                    objective = change.Goal.Objective,
-                    phase = GoalStore.PhaseName(change.Goal.Phase),
-                    roundsStarted = change.Goal.RoundsStarted,
-                    maxGoalRounds = change.Goal.MaxGoalRounds,
-                    blockedReason = change.Goal.BlockedReason is null
+                    ["id"] = goal.Id,
+                    ["revision"] = goal.Revision,
+                    ["objective"] = goal.Objective,
+                    ["phase"] = GoalStore.PhaseName(goal.Phase),
+                    ["roundsStarted"] = goal.RoundsStarted,
+                    ["maxGoalRounds"] = goal.MaxGoalRounds,
+                    ["blockedReason"] = goal.BlockedReason is not { } blocked
                         ? null
-                        : new { code = change.Goal.BlockedReason.Code, message = change.Goal.BlockedReason.Message },
-                    createdAt = change.Goal.CreatedAt,
-                    updatedAt = change.Goal.UpdatedAt,
+                        : new JsonObject { ["code"] = blocked.Code, ["message"] = blocked.Message },
+                    ["createdAt"] = goal.CreatedAt,
+                    ["updatedAt"] = goal.UpdatedAt,
                 },
-            clearedId = change.ClearedId,
-            clearedRevision = change.ClearedRevision,
-            reason = change.Reason,
+            ["clearedId"] = change.ClearedId,
+            ["clearedRevision"] = change.ClearedRevision,
+            ["reason"] = change.Reason,
         });
 
     /// <summary>记录一轮自动续行的注入提示词（goal/round）。重建历史时映射为带注入标记的 User 消息。</summary>
     public void AppendGoalRound(string goalId, int round, int maxRounds, string content) =>
-        AppendLine(new { role = "goal/round", ts = DateTime.Now, goalId, round, maxRounds, content });
+        AppendLine(new JsonObject
+        {
+            ["role"] = "goal/round", ["ts"] = DateTime.Now, ["goalId"] = goalId, ["round"] = round,
+            ["maxRounds"] = maxRounds, ["content"] = content,
+        });
 
     /// <summary>
     /// 记录工作流事件（workflow/run-start、node-start、node-end、run-end）。
@@ -859,33 +1041,35 @@ public sealed class SessionStore
         switch (evt.Kind)
         {
             case "run-start":
-                AppendLine(new
+                AppendLine(new JsonObject
                 {
-                    role = "workflow/run-start", ts = DateTime.Now, turn,
-                    runId = evt.RunId, name = evt.Name, nodeCount = evt.NodeCount, maxParallel = evt.MaxParallel,
+                    ["role"] = "workflow/run-start", ["ts"] = DateTime.Now, ["turn"] = turn,
+                    ["runId"] = evt.RunId, ["name"] = evt.Name, ["nodeCount"] = evt.NodeCount,
+                    ["maxParallel"] = evt.MaxParallel,
                 });
                 break;
             case "node-start":
-                AppendLine(new
+                AppendLine(new JsonObject
                 {
-                    role = "workflow/node-start", ts = DateTime.Now, turn,
-                    runId = evt.RunId, seq = evt.Seq, nodeId = evt.NodeId, phase = evt.Phase,
+                    ["role"] = "workflow/node-start", ["ts"] = DateTime.Now, ["turn"] = turn,
+                    ["runId"] = evt.RunId, ["seq"] = evt.Seq, ["nodeId"] = evt.NodeId, ["phase"] = evt.Phase,
                 });
                 break;
             case "node-end":
-                AppendLine(new
+                AppendLine(new JsonObject
                 {
-                    role = "workflow/node-end", ts = DateTime.Now, turn,
-                    runId = evt.RunId, seq = evt.Seq, nodeId = evt.NodeId, phase = evt.Phase,
-                    outcome = evt.Outcome, steps = evt.Steps, durationMs = evt.DurationMs, error = evt.Error,
+                    ["role"] = "workflow/node-end", ["ts"] = DateTime.Now, ["turn"] = turn,
+                    ["runId"] = evt.RunId, ["seq"] = evt.Seq, ["nodeId"] = evt.NodeId, ["phase"] = evt.Phase,
+                    ["outcome"] = evt.Outcome, ["steps"] = evt.Steps, ["durationMs"] = evt.DurationMs,
+                    ["error"] = evt.Error,
                 });
                 break;
             case "run-end":
-                AppendLine(new
+                AppendLine(new JsonObject
                 {
-                    role = "workflow/run-end", ts = DateTime.Now, turn,
-                    runId = evt.RunId, name = evt.Name, outcome = evt.Outcome,
-                    durationMs = evt.DurationMs, error = evt.Error,
+                    ["role"] = "workflow/run-end", ["ts"] = DateTime.Now, ["turn"] = turn,
+                    ["runId"] = evt.RunId, ["name"] = evt.Name, ["outcome"] = evt.Outcome,
+                    ["durationMs"] = evt.DurationMs, ["error"] = evt.Error,
                 });
                 break;
         }
@@ -893,23 +1077,26 @@ public sealed class SessionStore
 
     /// <summary>记录轮末的改动汇总（workspace/changes），供审计与后续调度复用。</summary>
     public void AppendWorkspaceChanges(
-        int turn, IReadOnlyList<WorkspaceChangeFile> files, int added, int removed) =>
-        AppendLine(new
+        int turn, IReadOnlyList<WorkspaceChangeFile> files, int added, int removed)
+    {
+        var array = new JsonArray();
+        foreach (var f in files)
         {
-            role = "workspace/changes",
-            ts = DateTime.Now,
-            turn,
-            files = files.Select(f => new
+            array.Add((JsonNode)new JsonObject
             {
-                path = f.RelPath,
-                action = f.Action,
-                added = f.Added,
-                removed = f.Removed,
-                deleted = f.Deleted,
-            }).ToArray(),
-            added,
-            removed,
+                ["path"] = f.RelPath,
+                ["action"] = f.Action,
+                ["added"] = f.Added,
+                ["removed"] = f.Removed,
+                ["deleted"] = f.Deleted,
+            });
+        }
+        AppendLine(new JsonObject
+        {
+            ["role"] = "workspace/changes", ["ts"] = DateTime.Now, ["turn"] = turn,
+            ["files"] = array, ["added"] = added, ["removed"] = removed,
         });
+    }
 
     // ------------------------------------------------------------------
     // 载入 / 回退
@@ -1005,10 +1192,11 @@ public sealed class SessionStore
     public int TrimTrailing(int n)
     {
         if (!PersistEnabled || n <= 0) return 0;
-        lock (_lock)
+        lock (_ioGate)
         {
-            if (!File.Exists(_activeFile)) return 0;
-            var lines = File.ReadAllLines(_activeFile, Encoding.UTF8)
+            var file = _activeFile;
+            if (!File.Exists(file)) return 0;
+            var lines = File.ReadAllLines(file, Encoding.UTF8)
                 .Where(l => !string.IsNullOrWhiteSpace(l)).ToList();
             if (lines.Count == 0) return 0;
 
@@ -1030,10 +1218,10 @@ public sealed class SessionStore
 
             DebugLog.Write(DebugLog.Category.Session,
                 $"回退会话 请求={n} 实际内容记录={removedContent} 剩余行={kept.Count}");
-            if (kept.Count == 0)
-                File.WriteAllText(_activeFile, "", Encoding.UTF8);
-            else
-                File.WriteAllLines(_activeFile, kept, Encoding.UTF8);
+            lock (_lock) _headerEnsuredFile = null;
+            // 原子写入：回退会话是整份重写，写一半崩掉会把整段历史变成半截
+            var text = kept.Count == 0 ? "" : string.Join(Environment.NewLine, kept) + Environment.NewLine;
+            AtomicFile.WriteAllText(file, text, NoBomUtf8);
             return removedContent;
         }
     }

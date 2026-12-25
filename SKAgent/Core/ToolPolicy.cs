@@ -62,6 +62,26 @@ public sealed class ToolPolicy
     public bool PlanMode { get; set; }
 
     /// <summary>
+    /// 本轮只读（用户在 <c>show_intent</c> 的确认候选里选了「先只做只读侦察」）。
+    ///
+    /// 为什么必须由程序执行：那个候选此前只给模型回一句「不要修改任何文件」，程序侧什么都不管——
+    /// 而 <c>ReadOnlyTask</c> 的只读判定看的是**用户原始消息**，用户选了这一项并不会让本轮变成只读轮，
+    /// 于是侦察预算的 16 / 24 步闸门照常生效，会反过来催模型「该落盘了」，把用户刚要求的只读推翻。
+    ///
+    /// 与 <see cref="ReadOnlyMode"/>（配置里的会话级只读）刻意分开：这一条只管**当轮**，
+    /// 轮首由主循环 <see cref="ResetTurnReadOnly"/> 复位，用户下一句说要改就能改。
+    /// 与 <see cref="BypassPermissions"/> 的关系是唯一一处例外：/bypass 放行其它所有闸门，
+    /// 但本轮只读是**用户在这一次确认里点的**，属于指令本身而不是权限策略——它照样生效。
+    /// </summary>
+    public bool TurnReadOnly { get; private set; }
+
+    /// <summary>进入「本轮只读」（<c>show_intent</c> 选「只读侦察」时由插件置位）。</summary>
+    public void EnterTurnReadOnly() => TurnReadOnly = true;
+
+    /// <summary>轮首复位「本轮只读」：用户下一句可能已经改成「可以改了」。</summary>
+    public void ResetTurnReadOnly() => TurnReadOnly = false;
+
+    /// <summary>
     /// 跳过权限检查（`/bypass` 切换，会话级；启动参数 `--dangerously-skip-permissions` 同样是这个开关）。
     /// 开启后工具级与参数级闸门**全部放行**，且白/黑名单、只读模式、计划模式一并失效——
     /// 用配置基线 + `permissions.json` 增量算出来的规则也不例外。
@@ -91,8 +111,23 @@ public sealed class ToolPolicy
     /// 是否还有**生效中**的限制。跳过权限检查时恒为 false，因此
     /// <c>BuildToolChoiceBehavior</c> 会走「默认 Auto（全部工具）」而非逐个过滤。
     /// </summary>
-    public bool IsRestricted => !BypassPermissions && (ReadOnlyMode || PlanMode || _allowed.Count > 0
-        || _denied.Count > 0 || _allowedArgs.Count > 0 || _deniedArgs.Count > 0);
+    /// <see cref="TurnReadOnly"/> 在 /bypass 下仍要算「有限制」：否则工具表会照常带上全部写类工具，
+    /// 模型照着编出来的调用会逐条被 <see cref="IsAllowed"/> 拦掉，白烧一轮上下文。
+    public bool IsRestricted => TurnReadOnly
+        || (!BypassPermissions && (ReadOnlyMode || PlanMode || _allowed.Count > 0
+            || _denied.Count > 0 || _allowedArgs.Count > 0 || _deniedArgs.Count > 0));
+
+    /// <summary>
+    /// 写类工具这一轮根本跑不起来：用户选了本轮只读侦察、配置了只读模式、或处于 /plan。
+    ///
+    /// 「该落盘了」「先验证再改」这些闸门全都以「读是为了写」为前提，前提不成立时它们只会
+    /// 把模型逼进死路：侦察硬阈值要开一轮**只写**、验证硬阈值要开一轮**只验证**，
+    /// 而这两类工具恰好都被拦着——拼出来的是一张空表，白烧一次请求，计数还不清零。
+    /// 此前只认 <see cref="TurnReadOnly"/>，配置级只读与 /plan 漏在外面，属于同一类缺陷。
+    /// （允许清单把这类工具排干净的情形另由调用方按「收紧后还剩几个工具」判定。）
+    /// </summary>
+    public bool WritesBlocked => TurnReadOnly
+        || (!BypassPermissions && (ReadOnlyMode || PlanMode));
 
     /// <summary>
     /// 判断工具是否允许执行；不允许时 <paramref name="denial"/> 给出原因（会作为工具结果回给模型，让它调整方案）。
@@ -100,7 +135,17 @@ public sealed class ToolPolicy
     /// </summary>
     public bool IsAllowed(string? functionName, out string denial)
     {
-        // 跳过权限检查（/bypass）：所有工具级闸门直接放行
+        // 本轮只读（show_intent 的「只读侦察」）：/bypass 也拦。用户点的是这一轮的做法，
+        // 不是权限策略的一个例外——放行等于让那一项重新变成一句空话。
+        if (TurnReadOnly && _readOnlyBlocked.Contains(Normalize(functionName)))
+        {
+            denial = $"本轮已按你的选择进入只读侦察，禁止调用会修改文件/系统状态的工具 {functionName}，已拦截。"
+                + "请只用只读工具（read_file / grep / glob / git_status 等）把结论写出来；确实需要动文件时，"
+                + "先说明要改什么，等用户下一句确认后再改。";
+            return false;
+        }
+
+        // 跳过权限检查（/bypass）：其余工具级闸门直接放行
         if (BypassPermissions)
         {
             denial = "";
@@ -271,9 +316,12 @@ public sealed class ToolPolicy
     public string Describe()
     {
         if (BypassPermissions)
-            return "跳过权限检查（/bypass on）：白/黑名单、只读、计划模式、项目外目录授权全部放行；命令护栏与工具钩子仍然生效";
+            return TurnReadOnly
+                ? "跳过权限检查（/bypass on）+ 本轮只读侦察：除写类工具外的闸门全部放行；命令护栏与工具钩子仍然生效"
+                : "跳过权限检查（/bypass on）：白/黑名单、只读、计划模式、项目外目录授权全部放行；命令护栏与工具钩子仍然生效";
         if (!IsRestricted) return "不限制（全部工具可用）";
         var parts = new List<string>();
+        if (TurnReadOnly) parts.Add("本轮只读（用户选了只读侦察）");
         if (PlanMode) parts.Add("计划模式（只读）");
         if (ReadOnlyMode) parts.Add("只读模式");
         if (_allowedEntries.Count > 0) parts.Add($"允许清单 [{string.Join(", ", _allowedEntries.OrderBy(x => x, StringComparer.OrdinalIgnoreCase))}]");

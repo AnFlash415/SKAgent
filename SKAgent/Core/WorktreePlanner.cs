@@ -347,24 +347,26 @@ public static class WorktreePlanner
         ArgumentNullException.ThrowIfNull(entries);
 
         if (entries.Count == 0)
-            return "  （没有工作树记录）";
+            return CommandOutput.Hint("（没有工作树记录）");
 
         var sb = new StringBuilder();
-        sb.AppendLine($"  工作树（{entries.Count} 个）：");
+        sb.AppendLine(CommandOutput.Head($"工作树（{entries.Count} 个）："));
 
+        // 按显示宽度补齐：工作树目录名可能含中文（`D:\项目\分支`），
+        // PadRight 按字符数补会让整列错开。
         var width = 0;
         foreach (var e in entries)
-            width = Math.Max(width, e.Path.Length);
+            width = Math.Max(width, ContextReport.DisplayWidth(e.Path));
 
         foreach (var e in entries)
         {
             var isCurrent = SamePath(e.Path, currentPath);
-            var mark = isCurrent ? "* " : "  ";
-            var line = $"  {mark}{e.Path.PadRight(width)}  {e.BranchLabel}";
+            var line = $"{ContextReport.PadRightDisplay(e.Path, width)}  {e.BranchLabel}";
             if (isCurrent) line += "   ← 当前";
             if (e.Locked) line += $"   [已锁定{(e.LockReason is null ? "" : "：" + e.LockReason)}]";
             if (e.PrunableReason is not null) line += $"   [可清理：{e.PrunableReason}]";
-            sb.AppendLine(line);
+            // 当前工作树用 `* ` 标记，其余落 `  - ` 条目——与任务清单/交付物清单同一套缩进树
+            sb.AppendLine(isCurrent ? CommandOutput.Head(line) : CommandOutput.Detail($"- {line}"));
         }
 
         return sb.ToString().TrimEnd();
@@ -377,14 +379,15 @@ public static class WorktreePlanner
     public static string FormatPlan(string path, string branch, string? baseBranch, string? currentBranch)
     {
         var sb = new StringBuilder();
-        sb.AppendLine("  将新建工作树：");
-        sb.AppendLine($"    分支：{branch}");
-        sb.AppendLine($"    起点：{(string.IsNullOrWhiteSpace(baseBranch) ? "当前 HEAD" : baseBranch)}");
-        sb.AppendLine($"    目录：{path}");
+        // 缩进树：标题 `* ` + 键值行 `  - 标签：值`（全角冒号，中文标签宽度变化时不会整列错开）。
+        sb.AppendLine(CommandOutput.Head("将新建工作树："));
+        sb.AppendLine(CommandOutput.Detail($"- 分支：{branch}"));
+        sb.AppendLine(CommandOutput.Detail($"- 起点：{(string.IsNullOrWhiteSpace(baseBranch) ? "当前 HEAD" : baseBranch)}"));
+        sb.AppendLine(CommandOutput.Detail($"- 目录：{path}"));
         var baseText = string.IsNullOrWhiteSpace(baseBranch) ? "" : " " + baseBranch;
-        sb.AppendLine($"    命令：git worktree add -b {branch} {path}{baseText}");
-        sb.AppendLine($"  说明：新工作树与当前工作区互不影响，可并行改动；进去执行命令需 cd 或新开终端" +
-                      $"{(string.IsNullOrWhiteSpace(currentBranch) ? "。" : $"（当前分支 {currentBranch}）。")}");
+        sb.AppendLine(CommandOutput.Detail($"- 命令：git worktree add -b {branch} {path}{baseText}"));
+        sb.AppendLine(CommandOutput.Hint($"说明：新工作树与当前工作区互不影响，可并行改动；进去执行命令需 cd 或新开终端" +
+                      $"{(string.IsNullOrWhiteSpace(currentBranch) ? "。" : $"（当前分支 {currentBranch}）。")}"));
         return sb.ToString().TrimEnd();
     }
 }

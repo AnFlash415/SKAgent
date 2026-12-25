@@ -112,7 +112,20 @@ public static class ChangeSet
         return new WorkspaceChangesSummary(items.Count, added, removed, ignored, items);
     }
 
-    /// <summary>渲染轮末改动汇总（纯文本，无 ANSI）；超过 <paramref name="maxFiles"/> 的行折叠成一行。</summary>
+    /// <summary>
+    /// 渲染轮末改动汇总（纯文本，无 ANSI）；超过 <paramref name="maxFiles"/> 的行折叠成一行。
+    ///
+    /// 形如（与「我理解的任务」同一套缩进树，不再画边框）：
+    /// <code>
+    /// * 本轮改动（3 个文件，+10 -2）
+    ///   - 修改 src/a.cs（+5 -1）
+    ///   - 新建 src/b.cs（+5 -0）
+    ///   - …另有 2 个文件
+    /// </code>
+    /// 旧版画 <c>┌─ … ┐</c> / <c>│</c> / <c>└─ … ┘</c>：右边框是纯装饰，还占两列；
+    /// <c>│</c> 又是 East-Asian Ambiguous，中文终端可能按双列渲染。
+    /// 减号同样用 ASCII <c>-</c>：<c>−</c>（U+2212）是 East-Asian Ambiguous，与半角 <c>+</c> 不等宽。
+    /// </summary>
     public static string FormatWorkspaceSummary(WorkspaceChangesSummary summary, int maxFiles = 12)
     {
         ArgumentNullException.ThrowIfNull(summary);
@@ -121,15 +134,14 @@ public static class ChangeSet
 
         var take = Math.Clamp(maxFiles <= 0 ? 12 : maxFiles, 1, 100);
         var sb = new StringBuilder();
-        sb.Append($"  ┌─ 本轮改动（{summary.Files} 个文件，+{summary.Added} −{summary.Removed}）─────────\n");
+        sb.Append(CommandOutput.Head($"本轮改动（{summary.Files} 个文件，+{summary.Added} -{summary.Removed}）")).Append('\n');
         foreach (var item in summary.Items.Take(take))
-            sb.Append($"  │ {item.Action} {item.RelPath}（+{item.Added} −{item.Removed}）\n");
+            sb.Append($"  - {item.Action} {item.RelPath}（+{item.Added} -{item.Removed}）\n");
         if (summary.Items.Count > take)
-            sb.Append($"  │ …另有 {summary.Items.Count - take} 个文件\n");
+            sb.Append($"  - …另有 {summary.Items.Count - take} 个文件\n");
         if (summary.Ignored > 0)
-            sb.Append($"  │ （已忽略 {summary.Ignored} 个构建/临时目录文件）\n");
-        sb.Append("  └────────────────────────────");
-        return sb.ToString();
+            sb.Append($"  - （已忽略 {summary.Ignored} 个构建/临时目录文件）\n");
+        return sb.ToString().TrimEnd('\n');
     }
 
     private static FileChangeSnapshot BuildOne(List<FileChangeEntry> group)

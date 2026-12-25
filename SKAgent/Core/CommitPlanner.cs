@@ -82,16 +82,17 @@ public static class CommitPlanner
             string path;
             string? oldPath = null;
 
-            // 重命名/复制：`old -> new`（两侧都可能带引号）
-            var arrow = rest.IndexOf(" -> ", StringComparison.Ordinal);
+            // 重命名/复制：`old -> new`（两侧都可能带引号）。
+            // 必须找**引号外**的分隔符：文件名本身可以是 `a -> b.txt`，直接 IndexOf 会从中间劈开。
+            var arrow = IndexOfUnquotedArrow(rest);
             if (arrow >= 0 && (x is 'R' or 'C' || y is 'R' or 'C'))
             {
-                oldPath = Unquote(rest[..arrow]);
-                path = Unquote(rest[(arrow + 4)..]);
+                oldPath = UnquotePath(rest[..arrow]);
+                path = UnquotePath(rest[(arrow + 4)..]);
             }
             else
             {
-                path = Unquote(rest);
+                path = UnquotePath(rest);
             }
 
             path = NormalizePath(path);
@@ -233,15 +234,18 @@ public static class CommitPlanner
         ArgumentNullException.ThrowIfNull(files);
 
         var sb = new System.Text.StringBuilder();
-        sb.AppendLine($"  将提交 {files.Count} 个文件：");
+        // 缩进树：标题 `* `、文件与提交信息正文落 `  - ` / 6 列续行——
+        // 与任务清单/交付物清单/本轮改动同一套写法，不再靠空格硬凑列。
+        sb.AppendLine(CommandOutput.Head($"将提交 {files.Count} 个文件："));
         foreach (var f in files.Take(MaxPreviewFiles))
-            sb.AppendLine($"    [{f.Action}] {f.Path}{(f.IsRename && f.OldPath is not null ? $"（原 {f.OldPath}）" : "")}");
+            sb.AppendLine(CommandOutput.Detail($"- [{f.Action}] {f.Path}{(f.IsRename && f.OldPath is not null ? $"（原 {f.OldPath}）" : "")}"));
         if (files.Count > MaxPreviewFiles)
-            sb.AppendLine($"    …（另有 {files.Count - MaxPreviewFiles} 个文件）");
+            sb.AppendLine(CommandOutput.Detail($"- …（另有 {files.Count - MaxPreviewFiles} 个文件）"));
 
-        sb.AppendLine("  提交信息：");
+        sb.AppendLine(CommandOutput.Head("提交信息："));
+        // 提交信息是**要原样粘进 git** 的正文，保持 6 列缩进且不做任何改写。
         foreach (var line in (message ?? "").Replace("\r\n", "\n").Split('\n'))
-            sb.AppendLine($"    {line}");
+            sb.AppendLine(CommandOutput.Detail($"    {line}"));
         return sb.ToString();
     }
 
@@ -249,14 +253,102 @@ public static class CommitPlanner
     public static string NormalizePath(string? path)
         => (path ?? "").Trim().Replace('\\', '/');
 
-    // ------------------------------------------------------------------
-
-    private static string Unquote(string text)
+    /// <summary>
+    /// 找 <c>old -&gt; new</c> 中间那个分隔符，**跳过引号内的**：被引号包住的路径里可以出现
+    /// <c> -> </c>（文件名就叫 <c>a -&gt; b.txt</c>），从中间劈开会得到两个都不存在的路径。
+    /// 引号内的 <c>\"</c> 已由 git 转义，所以见到反斜杠要跳过下一个字符。
+    /// 找不到返回 -1。
+    /// </summary>
+    private static int IndexOfUnquotedArrow(string text)
     {
-        var t = text.Trim();
-        if (t.Length >= 2 && t[0] == '"' && t[^1] == '"')
-            t = t[1..^1];
-        return t;
+        var inQuote = false;
+        for (var i = 0; i < text.Length; i++)
+        {
+            var ch = text[i];
+            if (inQuote && ch == '\\')
+            {
+                i++;   // 跳过转义对（\" / \\）
+                continue;
+            }
+            if (ch == '"')
+            {
+                inQuote = !inQuote;
+                continue;
+            }
+            if (!inQuote && ch == ' ' && i + 3 < text.Length
+                && text[i + 1] == '-' && text[i + 2] == '>' && text[i + 3] == ' ')
+                return i;
+        }
+        return -1;
+    }
+
+    /// <summary>
+    /// 还原 git 给路径加的 C 风格引号（<c>status --porcelain</c> / <c>diff --numstat</c> 共用）。
+    ///
+    /// git 只在路径「不普通」时才加引号（空格、双引号、反斜杠、控制字符；<c>core.quotepath=true</c>
+    /// 时还包括所有非 ASCII 字符），引号内按 C 字符串规则转义：
+    /// <c>\n \t \\ \" \NNN</c>（八进制字节）。不还原的话，路径里会留下字面量 <c>\346\243\200</c>，
+    /// 与磁盘上的「检」对不上——<c>/commit</c> 按路径选中就会漏文件。
+    ///
+    /// 调用方仍应先让 git 用 <c>-c core.quotepath=false</c>（见 <c>GitPlugin</c>）：那样中文路径
+    /// 直接是 UTF-8 原文，这里的还原只剩「带空格/引号的文件名」这一小撮情形。
+    /// </summary>
+    public static string UnquotePath(string? text)
+    {
+        var t = (text ?? "").Trim();
+        if (t.Length < 2 || t[0] != '"' || t[^1] != '"')
+            return t;
+
+        // 转义是**按字节**的（一个汉字是 2~3 个 \NNN），所以先还原成字节数组再统一解码：
+        // 逐字节转成 char 会得到一串拉丁字母，中文永远拼不回来。
+        var bytes = new List<byte>(t.Length);
+        for (var i = 1; i < t.Length - 1; i++)
+        {
+            var ch = t[i];
+            if (ch != '\\' || i + 1 >= t.Length - 1)
+            {
+                bytes.AddRange(System.Text.Encoding.UTF8.GetBytes(ch.ToString()));
+                continue;
+            }
+
+            var esc = t[++i];
+            switch (esc)
+            {
+                case 'a': bytes.Add(0x07); break;
+                case 'b': bytes.Add(0x08); break;
+                case 'f': bytes.Add(0x0C); break;
+                case 'n': bytes.Add(0x0A); break;
+                case 'r': bytes.Add(0x0D); break;
+                case 't': bytes.Add(0x09); break;
+                case 'v': bytes.Add(0x0B); break;
+                case '\\': bytes.Add(0x5C); break;
+                case '"': bytes.Add(0x22); break;
+                default:
+                    if (esc is >= '0' and <= '7')
+                    {
+                        // 最多三位八进制 → 一个字节
+                        var value = esc - '0';
+                        var digits = 1;
+                        while (digits < 3 && i + 1 < t.Length - 1 && t[i + 1] is >= '0' and <= '7')
+                        {
+                            value = value * 8 + (t[++i] - '0');
+                            digits++;
+                        }
+                        bytes.Add((byte)value);
+                    }
+                    else
+                    {
+                        // 未知转义：原样保留反斜杠，别把路径吃掉一个字符
+                        bytes.Add(0x5C);
+                        bytes.AddRange(System.Text.Encoding.UTF8.GetBytes(esc.ToString()));
+                    }
+                    break;
+            }
+        }
+
+        // 与读文件同一套识别（UTF-8 优先、失败回退 GBK）：git 的八进制转义是仓库里路径的
+        // 原始字节，GBK 仓库的 `.git` 里存的就是 GBK。
+        return Plugins.FileSystemPlugin.DecodeWithEncoding([.. bytes]).Text;
     }
 
     private static bool IsDoc(ChangedFile f)

@@ -51,24 +51,27 @@ public sealed record CommandRisk(string Rule, CommandRiskLevel Level, string Rea
 /// 因此可以离线穷举测试。真正的确认交互在 <c>CommandPlugin</c>。
 /// 规则是启发式的，会漏也会误报——它的定位是「拦住明显的灾难」，不是沙箱。
 /// </summary>
-public static class CommandGuard
+public static partial class CommandGuard
 {
     /// <summary>超过这个长度的命令不做逐段分析（避免正则/分词在超长串上退化）。</summary>
     public const int MaxAnalyzeLength = 8000;
 
-    private static readonly Regex SegmentSplitter = new(
+    [GeneratedRegex(
         @"&&|\|\||;|\| |\||\r?\n",
-        RegexOptions.Compiled | RegexOptions.CultureInvariant);
+        RegexOptions.CultureInvariant)]
+    private static partial Regex SegmentSplitter { get; }
 
     /// <summary>管道执行下载脚本：<c>curl … | sh</c> / <c>iwr … | iex</c>。要在分段前对整串判断。</summary>
-    private static readonly Regex PipeToShell = new(
+    [GeneratedRegex(
         @"\b(curl|wget|invoke-webrequest|iwr)\b[^|]*\|[^|]*\b(sh|bash|zsh|python|python3|node|perl|powershell|pwsh|iex|invoke-expression)\b",
-        RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex PipeToShell { get; }
 
     /// <summary>fork bomb 的经典写法 <c>:(){ :|:& };:</c>。</summary>
-    private static readonly Regex ForkBomb = new(
+    [GeneratedRegex(
         @":\s*\(\s*\)\s*\{.*:\s*\|\s*:.*\}",
-        RegexOptions.Compiled | RegexOptions.CultureInvariant);
+        RegexOptions.CultureInvariant)]
+    private static partial Regex ForkBomb { get; }
 
     // ------------------------------------------------------------------
     // 对外接口
@@ -180,13 +183,13 @@ public static class CommandGuard
             return "";
 
         var sb = new StringBuilder();
-        sb.AppendLine($"! [命令护栏] 该命令命中 {risks.Count} 条风险规则：");
-        sb.AppendLine($"    命令：{OneLine(command)}");
+        sb.AppendLine(CommandOutput.Warning($"[命令护栏] 该命令命中 {risks.Count} 条风险规则："));
+        sb.AppendLine(CommandOutput.Detail($"- 命令：{OneLine(command)}"));
         foreach (var r in risks)
         {
-            sb.AppendLine($"    [{LevelText(r.Level)}] {r.Reason}");
+            sb.AppendLine(CommandOutput.Detail($"- [{LevelText(r.Level)}] {r.Reason}"));
             if (r.Suggestion.Length > 0)
-                sb.AppendLine($"           建议：{r.Suggestion}");
+                sb.AppendLine(CommandOutput.Detail($"  建议：{r.Suggestion}"));
         }
         return sb.ToString().TrimEnd();
     }
@@ -441,6 +444,42 @@ public static class CommandGuard
                         "缩小目标路径，或只改单个文件的权限");
                 break;
 
+            // ---- 按名字批量杀进程：会波及同一台机器上**所有**用这个运行时的窗口 ----
+            // 实测会话 20261203-105945 为释放内存反复执行 `taskkill /F /IM dart.exe` /
+            // `taskkill /F /IM java.exe`——用户编辑器里的 Dart Analysis Server、别的项目的
+            // Gradle daemon 全被一起杀掉，且没有任何提示。只杀自己启动的进程应走 PID。
+            case "taskkill":
+                if (HasNameKill(args))
+                    add("kill.by.image", CommandRiskLevel.High,
+                        "按映像名结束**整台机器**上所有同名进程（不止当前项目），会连带杀掉用户正在用的程序",
+                        "只结束自己启动的进程：用 wait_command / stop_command 拿 PID，或 taskkill /PID <pid> /T /F；"
+                        + "构建缓存占内存应先看 wait_command 列表里本项目还在跑的进程");
+                break;
+
+            case "stop-process":
+                // 注意管道场景：`Get-Process dart | Stop-Process` 的第二段没有参数，
+                // 被管道切出来后只剩光秃秃的 Stop-Process——它只在这种写法里成立，
+                // 杀的是第一段按名字查出来的全部进程，同样算批量。
+                if (HasNameKill(args) || !HasPidTarget(args))
+                    add("kill.by.name", CommandRiskLevel.High,
+                        "按名字（或经管道传入的进程集合）结束匹配到的全部进程（不止当前项目），会连带杀掉用户正在用的程序",
+                        "只结束自己启动的进程：用 stop_command(pid=…)，或 Stop-Process -Id <pid>");
+                break;
+
+            case "kill":
+                if (HasNameKill(args))
+                    add("kill.by.name", CommandRiskLevel.High,
+                        "按名字结束匹配到的全部进程（不止当前项目），会连带杀掉用户正在用的程序",
+                        "只结束自己启动的进程：用 stop_command(pid=…)，或 kill <pid>");
+                break;
+
+            case "killall":
+            case "pkill":
+                add("kill.by.pattern", CommandRiskLevel.High,
+                    "按名字/模式批量结束进程（不止当前项目），会连带杀掉用户正在用的程序",
+                    "只结束自己启动的进程：用 stop_command(pid=…)，或 kill <pid>");
+                break;
+
             case "takeown":
             case "icacls":
                 add("acl.change", CommandRiskLevel.Medium,
@@ -560,4 +599,26 @@ public static class CommandGuard
 
     private static bool HasLongFlag(IReadOnlyList<string> args, string flag)
         => args.Any(a => a.Equals(flag, StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>
+    /// 这批参数是不是「按名字批量杀进程」：<c>taskkill /IM x</c>、<c>Stop-Process -Name x</c>、
+    /// <c>kill -NAME</c> 的任意等价写法（<c>/im</c> / <c>-im</c>；<c>-Name</c> / <c>/Name</c>）。
+    /// 按 PID 的写法（<c>/PID 1234</c>、<c>-Id 1234</c>）不算批量，放行。
+    /// </summary>
+    /// <summary>是否带了明确的 PID 目标（<c>-Id</c> / <c>-ProcessId</c> / 纯数字参数）——按 PID 杀是安全的。</summary>
+    private static bool HasPidTarget(IReadOnlyList<string> args)
+        => args.Any(a =>
+            a.Equals("-id", StringComparison.OrdinalIgnoreCase)
+            || a.Equals("-processid", StringComparison.OrdinalIgnoreCase)
+            || a.StartsWith("-id:", StringComparison.OrdinalIgnoreCase)
+            || a.All(char.IsAsciiDigit) && a.Length > 0);
+
+    private static bool HasNameKill(IReadOnlyList<string> args)
+        => args.Any(a =>
+            a.Equals("/im", StringComparison.OrdinalIgnoreCase)
+            || a.Equals("-im", StringComparison.OrdinalIgnoreCase)
+            || a.StartsWith("/im:", StringComparison.OrdinalIgnoreCase)
+            || a.StartsWith("-im:", StringComparison.OrdinalIgnoreCase)
+            || a.Equals("-name", StringComparison.OrdinalIgnoreCase)
+            || a.Equals("/name", StringComparison.OrdinalIgnoreCase));
 }

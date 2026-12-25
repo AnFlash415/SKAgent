@@ -4,7 +4,7 @@ namespace SKAgent.Core;
 
 /// <summary>
 /// /model 命令的纯逻辑：把用户参数解析成实际模型名、生成可读的模型列表。
-/// 抽成静态类便于离线 E2E 直接测（不依赖 Kernel / 网关）。
+/// 抽成静态类便于离线 E2E 直接测（不依赖 ToolRegistry / 网关）。
 /// </summary>
 internal static class ModelSelector
 {
@@ -40,22 +40,25 @@ internal static class ModelSelector
 
         var isDefault = string.Equals(current, defaultModel?.Trim(), StringComparison.OrdinalIgnoreCase);
         var sb = new StringBuilder();
-        sb.AppendLine($"当前模型: {current}" + (isDefault
+        sb.AppendLine(CommandOutput.Head($"当前模型: {current}" + (isDefault
             ? "（配置默认）"
-            : $"（配置默认 {defaultModel}，用 /model default 切回）"));
+            : $"（配置默认 {defaultModel}，用 /model default 切回）")));
 
         if (names.Count > 0)
         {
-            sb.AppendLine("可用模型:");
+            sb.AppendLine(CommandOutput.Head("可用模型："));
             foreach (var name in names)
             {
-                var mark = string.Equals(name, current, StringComparison.OrdinalIgnoreCase) ? "* " : "  ";
+                // 当前模型占 `* ` 槽、其余落 `  - ` 条目——与任务清单/交付物清单同一套缩进树
+                var isCurrent = string.Equals(name, current, StringComparison.OrdinalIgnoreCase);
                 var note = string.Equals(name, defaultModel?.Trim(), StringComparison.OrdinalIgnoreCase) ? "  (默认)" : "";
-                sb.AppendLine($"{mark}{name}{note}");
+                sb.AppendLine(isCurrent
+                    ? CommandOutput.Head($"{name}{note}")
+                    : CommandOutput.Detail($"- {name}{note}"));
             }
         }
 
-        sb.Append("用法: /model <模型名> 切换；/model default 切回配置默认（仅影响之后的请求）。");
+        sb.Append(CommandOutput.Hint("用法: /model <模型名> 切换；/model default 切回配置默认（仅影响之后的请求）。"));
         return sb.ToString();
     }
 }

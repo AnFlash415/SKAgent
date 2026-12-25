@@ -63,7 +63,9 @@ public static class PermissionStore
                 ["allowed"] = ToArray(rules.Allowed),
                 ["denied"] = ToArray(rules.Denied),
             };
-            File.WriteAllText(path,
+            // 原子写入：写到一半崩溃时不能让权限文件变成半截 JSON——Load 会当成「没有规则」，
+            // 下一次保存再把原规则整个覆盖掉。
+            AtomicFile.WriteAllText(path,
                 obj.ToJsonString(new JsonSerializerOptions { WriteIndented = true }),
                 new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
             return true;
@@ -157,7 +159,7 @@ public static class PermissionStore
     private static JsonArray ToArray(IReadOnlyList<string> items)
     {
         var array = new JsonArray();
-        foreach (var item in items) array.Add(item);
+        foreach (var item in items) array.Add((JsonNode?)item);
         return array;
     }
 }

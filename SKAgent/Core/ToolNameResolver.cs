@@ -1,4 +1,4 @@
-using Microsoft.SemanticKernel;
+using SKAgent.Llm;
 
 namespace SKAgent.Core;
 
@@ -6,7 +6,7 @@ namespace SKAgent.Core;
 /// 工具调用名容错：模型偶尔把「插件名」写错（实测一处会话里出现
 /// <c>CommandPlugin.read_file</c>、<c>CommandPlugin.grep</c>、<c>CommandPlugin.edit_file</c>、
 /// <c>FileSystemPlugin.run_command</c>），而函数本身存在、只是挂在别的插件下。
-/// SK 不会自己回退，直接抛
+/// 工具表不会自己回退，直接抛
 /// «The plugin collection does not contain a plugin and/or function with the specified names.»
 /// ——这次调用白丢，模型得再跑一轮重发，白烧一步与一段上下文。
 ///
@@ -43,7 +43,7 @@ internal static class ToolNameResolver
 
     /// <summary>
     /// 解析一次工具调用。<paramref name="catalog"/> 是「当前可调用的 插件/函数」清单
-    /// （生产环境来自 <c>Kernel.Plugins</c>）。
+    /// （生产环境来自 <c>ToolRegistry.Plugins</c>）。
     /// </summary>
     public static Resolution Resolve(
         string? pluginName,
@@ -86,7 +86,7 @@ internal static class ToolNameResolver
         if (hits.Count == 1)
         {
             var (p, f) = hits[0];
-            // 没给插件名时 SK 本就能按函数名全局解析，不必改写插件
+            // 没给插件名时工具表本就能按函数名全局解析，不必改写插件
             return string.IsNullOrEmpty(plugin)
                 ? new(Kind.Unchanged, null, f, [])
                 : new(Kind.Repaired, p, f, []);
@@ -99,8 +99,44 @@ internal static class ToolNameResolver
                     .OrderBy(s => s, StringComparer.Ordinal)
                     .ToList());
 
+        // ④ 别名：本机工具表里没有这个名字，但它是另一个 Agent 产品的常见工具名
+        // （实测模型偶尔直接发 Task / Bash / Read / Write / Edit）。只在**原名完全找不到**时生效，
+        // 且只映射到当前工具表里真实存在的函数；映射成功按 Repaired 处理，终端会打印一次纠正提示。
+        var alias = Aliases.FirstOrDefault(a => a.Alias.Equals(function, StringComparison.OrdinalIgnoreCase));
+        if (!string.IsNullOrEmpty(alias.Alias))
+        {
+            var aliasHits = list
+                .Where(x => x.Function.Equals(alias.Target, StringComparison.OrdinalIgnoreCase))
+                .ToList();
+            if (aliasHits.Count == 1)
+            {
+                var (p, f) = aliasHits[0];
+                return new(Kind.Repaired, p, f, []);
+            }
+            if (aliasHits.Count > 1)
+                return new(
+                    Kind.Ambiguous, plugin, function,
+                    aliasHits.Select(h => $"{h.Plugin}.{h.Function}")
+                        .OrderBy(s => s, StringComparer.Ordinal)
+                        .ToList());
+        }
+
         return new(Kind.Missing, plugin, function, []);
     }
+
+    /// <summary>
+    /// 跨产品工具名别名表（大小写不敏感，只按函数名比对）：模型偶尔沿用别的 Agent 产品的工具名，
+    /// 本机没有同名工具时映射到等价函数。**只在原名查找落空后才会查这张表**，
+    /// 且目标必须真实存在于当前清单（未注册的工具——如 MCP 没配时——仍然报「工具不存在」）。
+    /// </summary>
+    internal static readonly (string Alias, string Target)[] Aliases =
+    [
+        ("Task", "invoke_subagent"),
+        ("Bash", "run_command"),
+        ("Read", "read_file"),
+        ("Write", "write_file"),
+        ("Edit", "edit_file"),
+    ];
 
     /// <summary>
     /// 把「解析不了」的结果变成一句给模型看的话。可执行、不含糊：
@@ -144,14 +180,14 @@ internal static class ToolNameResolver
     }
 
     /// <summary>
-    /// 从 Kernel 的插件集合取「插件/函数」清单。**每轮重建**——MCP 服务器可在会话中热增删，
+    /// 从 ToolRegistry 的插件集合取「插件/函数」清单。**每轮重建**——MCP 服务器可在会话中热增删，
     /// 缓存一份会让新注册的工具被误判为「不存在」。
     /// </summary>
-    public static IReadOnlyList<(string Plugin, string Function)> Catalog(Kernel kernel)
+    public static IReadOnlyList<(string Plugin, string Function)> Catalog(ToolRegistry kernel)
     {
         var list = new List<(string, string)>();
         foreach (var plugin in kernel.Plugins)
-            foreach (var meta in plugin.GetFunctionsMetadata())
+            foreach (var meta in plugin)
                 list.Add((plugin.Name, meta.Name));
         return list;
     }
@@ -165,6 +201,56 @@ internal static class ToolNameResolver
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .OrderBy(n => n, StringComparer.Ordinal)
             .ToList();
+
+    /// <summary>
+    /// 取「写进会话文件」用的插件名。会话里的工具账本是续聊、导出、统计与
+    /// <c>RebuildChatHistory</c> 的依据，只留一个裸函数名就还原不出它属于哪个插件
+    /// （实测续聊后模型看到 <c>- 调用 read_file</c>，不知道是文件工具还是别家的同名函数）。
+    ///
+    /// 优先用调用上**已解析**的插件名；模型只给了函数名（工具表本就能按函数名全局解析，
+    /// 所以 <see cref="Resolution.Plugin"/> 为 null）时按清单反查唯一归属；仍查不到返回空串。
+    /// </summary>
+    public static string PersistedPluginName(
+        string? pluginName,
+        string? functionName,
+        IEnumerable<(string Plugin, string Function)> catalog)
+    {
+        var plugin = pluginName?.Trim();
+        if (!string.IsNullOrEmpty(plugin)) return plugin;
+
+        var function = functionName?.Trim();
+        if (string.IsNullOrEmpty(function)) return "";
+
+        // 未经 Resolve 的调用，函数名里可能仍带着「插件.函数」
+        var dot = function.LastIndexOf('.');
+        if (dot > 0 && dot < function.Length - 1)
+            return function[..dot];
+
+        var hits = new List<string>();
+        foreach (var (p, f) in catalog)
+            if (f.Equals(function, StringComparison.OrdinalIgnoreCase) &&
+                !hits.Contains(p, StringComparer.OrdinalIgnoreCase))
+                hits.Add(p);
+
+        // 同名函数挂在多个插件时无从判断，宁可留空也不写一个可能错的
+        return hits.Count == 1 ? hits[0] : "";
+    }
+
+    /// <summary>
+    /// 会话文件里一次工具调用的身份：<c>tool_call</c> 与配对的 <c>tool_result</c> 两行**必须一致**。
+    ///
+    /// 此前两条路径各算各的——<c>tool_call</c> 走 <see cref="PersistedPluginName"/>（能按清单反查），
+    /// <c>tool_result</c> 直接写 <c>call.PluginName ?? ""</c>。而 <see cref="Apply"/> 在「模型只给
+    /// 函数名、全局唯一」时**故意**把 <c>PluginName</c> 留成 null，于是同一调用的两行一个
+    /// 有插件名、一个是空串（实测会话 20261125-095500 第 755/767 行，全机 3 个会话共 92 处）。
+    /// 下游都有降级（导出/统计只看函数名），所以不影响正确性，但账本字段自相矛盾。
+    ///
+    /// 统一在这里算一次，两边共用：插件名按清单反查，函数名取调用上的规范写法。
+    /// </summary>
+    public static (string Plugin, string Function) PersistedIdentity(
+        FunctionCallContent call,
+        IEnumerable<(string Plugin, string Function)> catalog)
+        => (PersistedPluginName(call.PluginName, call.FunctionName, catalog), call.FunctionName ?? "");
 
     /// <summary>
     /// 把解析结果落回调用对象。<see cref="FunctionCallContent.PluginName"/> /
@@ -184,7 +270,8 @@ internal static class ToolNameResolver
             string.Equals(function, call.FunctionName, StringComparison.Ordinal))
             return call;
 
-        return new FunctionCallContent(function, plugin, call.Id, call.Arguments);
+        // 只换了名字，参数逐字未动：原文一并带过去，回放仍然走「原样发回」。
+        return new FunctionCallContent(function, plugin, call.Id, call.Arguments, call.RawArguments);
     }
 
     /// <summary>

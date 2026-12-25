@@ -1,7 +1,7 @@
 using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.Json.Nodes;
-using Microsoft.SemanticKernel;
+using SKAgent.Llm;
 
 namespace SKAgent.Core;
 
@@ -34,7 +34,7 @@ public sealed class StreamJsonWriter
 
     /// <summary>会话开始事件。</summary>
     public void Init(string? sessionId, string? model, string? workingRoot) =>
-        Emit(new Dictionary<string, object?>
+        Emit(new JsonObject
         {
             ["type"] = "system",
             ["subtype"] = "init",
@@ -49,10 +49,10 @@ public sealed class StreamJsonWriter
     {
         if (string.IsNullOrEmpty(text))
             return;
-        Emit(new Dictionary<string, object?>
+        Emit(new JsonObject
         {
             ["type"] = "stream_event",
-            ["event"] = new Dictionary<string, object?>
+            ["event"] = new JsonObject
             {
                 ["type"] = "text_delta",
                 ["text"] = text,
@@ -65,15 +65,15 @@ public sealed class StreamJsonWriter
     {
         if (string.IsNullOrEmpty(text))
             return;
-        Emit(new Dictionary<string, object?>
+        Emit(new JsonObject
         {
             ["type"] = "assistant",
-            ["message"] = new Dictionary<string, object?>
+            ["message"] = new JsonObject
             {
                 ["role"] = "assistant",
-                ["content"] = new object[]
+                ["content"] = new JsonArray
                 {
-                    new Dictionary<string, object?> { ["type"] = "text", ["text"] = text },
+                    (JsonNode)new JsonObject { ["type"] = "text", ["text"] = text },
                 },
             },
         });
@@ -87,24 +87,24 @@ public sealed class StreamJsonWriter
     }
 
     /// <summary>
-    /// 模型请求调用工具（纯数据版，供事件流宿主使用——不再依赖 SK 的 <see cref="FunctionCallContent"/>）。
+    /// 模型请求调用工具（纯数据版，供事件流宿主使用，不依赖 <see cref="FunctionCallContent"/>）。
     /// </summary>
     public void ToolUse(string? id, string? name, IReadOnlyDictionary<string, object?>? input)
     {
-        Emit(new Dictionary<string, object?>
+        Emit(new JsonObject
         {
             ["type"] = "assistant",
-            ["message"] = new Dictionary<string, object?>
+            ["message"] = new JsonObject
             {
                 ["role"] = "assistant",
-                ["content"] = new object[]
+                ["content"] = new JsonArray
                 {
-                    new Dictionary<string, object?>
+                    (JsonNode)new JsonObject
                     {
                         ["type"] = "tool_use",
                         ["id"] = id,
                         ["name"] = name,
-                        ["input"] = input ?? new Dictionary<string, object?>(),
+                        ["input"] = InputNode(input),
                     },
                 },
             },
@@ -123,15 +123,15 @@ public sealed class StreamJsonWriter
     /// </summary>
     public void ToolResult(string? id, string? name, string? content, bool isError)
     {
-        Emit(new Dictionary<string, object?>
+        Emit(new JsonObject
         {
             ["type"] = "user",
-            ["message"] = new Dictionary<string, object?>
+            ["message"] = new JsonObject
             {
                 ["role"] = "user",
-                ["content"] = new object[]
+                ["content"] = new JsonArray
                 {
-                    new Dictionary<string, object?>
+                    (JsonNode)new JsonObject
                     {
                         ["type"] = "tool_result",
                         ["tool_use_id"] = id,
@@ -152,8 +152,17 @@ public sealed class StreamJsonWriter
         WriteRaw(CliOptions.FormatJson(
             reply, sessionId, model, usage, cost, isError, error, structuredOutput, indented: false));
 
-    private void Emit(Dictionary<string, object?> payload) =>
-        WriteRaw(JsonSerializer.Serialize(payload, Options));
+    private void Emit(JsonObject payload) =>
+        WriteRaw(payload.ToJsonString(Options));
+
+    private static JsonObject InputNode(IReadOnlyDictionary<string, object?>? input)
+    {
+        var node = new JsonObject();
+        if (input is not null)
+            foreach (var pair in input)
+                node[pair.Key] = AppJson.ToNode(pair.Value);
+        return node;
+    }
 
     private void WriteRaw(string line)
     {
@@ -164,7 +173,7 @@ public sealed class StreamJsonWriter
         }
     }
 
-    /// <summary>把工具参数转成普通字典再序列化（不直接序列化 KernelArguments，避免带出元数据）。</summary>
+    /// <summary>把工具参数转成普通字典再序列化（不直接序列化 ToolArguments，避免带出元数据）。</summary>
     private static Dictionary<string, object?> ArgumentMap(FunctionCallContent call)
     {
         var map = new Dictionary<string, object?>(StringComparer.Ordinal);

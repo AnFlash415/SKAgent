@@ -50,7 +50,10 @@ public sealed record InventoryContext(
     IReadOnlyList<PluginManifest> Plugins,
     IReadOnlyList<McpServerConfig> McpServers,
     IReadOnlyList<string> ToolNames,
-    IReadOnlyList<ToolRegistryPlugin.ToolHealthIssue> ToolIssues)
+    IReadOnlyList<ToolRegistryPlugin.ToolHealthIssue> ToolIssues,
+    string? ProjectWritableSkillsRoot = null,
+    IReadOnlyList<string>? ProjectSkillRoots = null,
+    IReadOnlyList<string>? UserSkillRoots = null)
 {
     /// <summary>空上下文（测试与降级用）。</summary>
     public static InventoryContext Empty { get; } =
@@ -85,9 +88,9 @@ public static class ComponentInventory
     /// <summary>状态标记（ASCII 两列，与终端状态行同一套前缀习惯）。</summary>
     public static string StatusMark(ComponentStatus status) => status switch
     {
-        ComponentStatus.Ok => "  ",
-        ComponentStatus.Warning => "! ",
-        _ => "x ",
+        ComponentStatus.Ok => CommandOutput.DetailMark,
+        ComponentStatus.Warning => CommandOutput.WarningMark,
+        _ => CommandOutput.FailureMark,
     };
 
     /// <summary>状态中文名。</summary>
@@ -157,10 +160,11 @@ public static class ComponentInventory
     /// <summary>渲染清单。默认只列非正常项，<paramref name="includeOk"/> 为真时全列。</summary>
     public static string Format(IReadOnlyList<InventoryItem> items, bool includeOk = false, int maxPerKind = MaxPerKind)
     {
-        if (items.Count == 0) return "没有任何组件。";
+        if (items.Count == 0) return CommandOutput.Detail("- 没有任何组件。");
 
+        // 与 CommandOutput 同一套排版：摘要与类别标题占 `* ` 槽、条目占两列状态槽
         var sb = new System.Text.StringBuilder();
-        sb.Append(Summarize(items)).Append('\n');
+        sb.Append(CommandOutput.Head(Summarize(items))).Append('\n');
 
         foreach (var kind in Enum.GetValues<ComponentKind>())
         {
@@ -173,7 +177,7 @@ public static class ComponentInventory
             var shown = includeOk ? group : group.Where(i => i.Status != ComponentStatus.Ok).ToList();
             if (shown.Count == 0) continue;
 
-            sb.Append('\n').Append(KindText(kind)).Append('\n');
+            sb.Append('\n').Append(CommandOutput.Head(KindText(kind))).Append('\n');
             var nameWidth = shown.Take(maxPerKind).Select(i => ContextReport.DisplayWidth(i.Name)).DefaultIfEmpty(0).Max();
             var srcWidth = shown.Take(maxPerKind).Select(i => ContextReport.DisplayWidth(ShortSource(i.Source))).DefaultIfEmpty(0).Max();
 
@@ -188,13 +192,13 @@ public static class ComponentInventory
             }
 
             if (shown.Count > maxPerKind)
-                sb.Append("  …另有 ").Append(shown.Count - maxPerKind).Append(" 项未列出\n");
+                sb.Append(CommandOutput.Detail($"- …另有 {shown.Count - maxPerKind} 项未列出")).Append('\n');
         }
 
         if (!includeOk)
         {
             var okCount = items.Count(i => i.Status == ComponentStatus.Ok);
-            if (okCount > 0) sb.Append("\n（另有 ").Append(okCount).Append(" 项正常，用 /pm list --all 查看）\n");
+            if (okCount > 0) sb.Append('\n').Append(CommandOutput.Hint($"（另有 {okCount} 项正常，用 /pm list --all 查看）")).Append('\n');
         }
 
         return sb.ToString().TrimEnd('\n');
@@ -206,13 +210,22 @@ public static class ComponentInventory
 
     private static void AddSkills(List<InventoryItem> items, InventoryContext ctx)
     {
-        var roots = new List<(string Root, string Source)>();
-        if (!string.IsNullOrWhiteSpace(ctx.SkillsRoot)) roots.Add((ctx.SkillsRoot, "项目"));
+        // 顺序与 SkillRegistryPlugin 的优先级一致：项目可写根 → 运行目录资产 → .claude/skills → 用户级 → 插件。
+        // 每条根按「目录布局」+「扁平布局（<分类>/<name>.md）」两种形状各自体检，扁平枚举跳过技能目录里的资源 .md。
+        var roots = new List<(string Root, string Source, bool Flat)>();
+        if (!string.IsNullOrWhiteSpace(ctx.ProjectWritableSkillsRoot))
+            roots.Add((ctx.ProjectWritableSkillsRoot, "项目", false));
+        if (!string.IsNullOrWhiteSpace(ctx.SkillsRoot))
+            roots.Add((ctx.SkillsRoot, "项目", false));
+        foreach (var root in ctx.ProjectSkillRoots ?? [])
+            if (!string.IsNullOrWhiteSpace(root)) roots.Add((root, "项目（.claude）", true));
+        foreach (var root in ctx.UserSkillRoots ?? [])
+            if (!string.IsNullOrWhiteSpace(root)) roots.Add((root, "用户（~/.claude）", true));
         foreach (var root in ctx.PluginSkillRoots ?? [])
-            if (!string.IsNullOrWhiteSpace(root)) roots.Add((root, "插件"));
+            if (!string.IsNullOrWhiteSpace(root)) roots.Add((root, "插件", true));
 
         var seen = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var (root, sourceLabel) in roots)
+        foreach (var (root, sourceLabel, flat) in roots)
         {
             List<string> dirs;
             try
@@ -222,7 +235,7 @@ public static class ComponentInventory
             }
             catch (Exception ex)
             {
-                items.Add(new InventoryItem(ComponentKind.Skill, Path.GetFileName(root), root,
+                items.Add(new InventoryItem(ComponentKind.Skill, Path.GetFileName(root), sourceLabel,
                     ComponentStatus.Warning, $"目录无法读取: {ex.Message}"));
                 continue;
             }
@@ -233,33 +246,59 @@ public static class ComponentInventory
                 var skillFile = Path.Combine(dir, "SKILL.md");
                 if (!File.Exists(skillFile))
                 {
-                    // Loader 只认含 SKILL.md 的目录，其余静默跳过——这正是要显式报出来的情况。
-                    items.Add(new InventoryItem(ComponentKind.Skill, name, sourceLabel,
-                        ComponentStatus.Broken, "目录缺 SKILL.md，加载时被跳过"));
+                    // 扁平布局的根里这通常只是分类目录（下面会按 *.md 枚举），不是坏技能；
+                    // 只认目录布局的根里没有 SKILL.md 的目录会被 Loader 静默跳过——这正是要显式报出来的情况。
+                    if (!flat)
+                        items.Add(new InventoryItem(ComponentKind.Skill, name, sourceLabel,
+                            ComponentStatus.Broken, "目录缺 SKILL.md，加载时被跳过"));
                     continue;
                 }
 
-                if (seen.TryGetValue(name, out var earlier))
-                {
-                    items.Add(new InventoryItem(ComponentKind.Skill, name, sourceLabel,
-                        ComponentStatus.Warning, $"同名技能已存在于{earlier}，本条被遮蔽"));
-                    continue;
-                }
-                seen[name] = sourceLabel;
+                AddSkillItem(items, seen, name, skillFile, sourceLabel, "SKILL.md");
+            }
 
-                var description = TryReadSkillDescription(skillFile);
-                items.Add(string.IsNullOrWhiteSpace(description)
-                    ? new InventoryItem(ComponentKind.Skill, name, sourceLabel,
-                        ComponentStatus.Warning, "SKILL.md 缺 description，清单里看不出用途")
-                    : new InventoryItem(ComponentKind.Skill, name, sourceLabel, ComponentStatus.Ok, ""));
+            if (!flat) continue;
+            var files = new List<string>();
+            try { SkillRegistryPlugin.CollectFlatSkillFiles(root, files); }
+            catch { continue; } // 无权限：上面已经按目录报过，扁平枚举失败静默跳过
+            foreach (var file in files.OrderBy(f => f, StringComparer.Ordinal))
+            {
+                var name = Path.GetFileNameWithoutExtension(file);
+                if (!SkillRegistryPlugin.IsValidName(name)) continue;
+                AddSkillItem(items, seen, name, file, sourceLabel, Path.GetFileName(file));
             }
         }
+    }
+
+    private static void AddSkillItem(
+        List<InventoryItem> items, Dictionary<string, string> seen,
+        string name, string skillFile, string sourceLabel, string fileName)
+    {
+        if (seen.TryGetValue(name, out var earlier))
+        {
+            items.Add(new InventoryItem(ComponentKind.Skill, name, sourceLabel,
+                ComponentStatus.Warning, $"同名技能已存在于{earlier}，本条被遮蔽"));
+            return;
+        }
+        seen[name] = sourceLabel;
+
+        var description = TryReadSkillDescription(skillFile);
+        items.Add(string.IsNullOrWhiteSpace(description)
+            ? new InventoryItem(ComponentKind.Skill, name, sourceLabel,
+                ComponentStatus.Warning, $"{fileName} 缺 description，清单里看不出用途")
+            : new InventoryItem(ComponentKind.Skill, name, sourceLabel, ComponentStatus.Ok, ""));
     }
 
     private static string TryReadSkillDescription(string path)
     {
         try
         {
+            // 与 list_skills 的 ReadDescription 同一口径（多行 description + 标题兜底），
+            // 否则清单会报「缺 description」而 list_skills 里明明有简介。
+            var desc = SkillRegistryPlugin.ReadDescription(path);
+            if (!string.IsNullOrWhiteSpace(desc)) return desc;
+
+            // 兼容旧清单里的 `- description: xxx` 列表项写法
             var text = FileSystemPlugin.DecodeWithEncoding(File.ReadAllBytes(path)).Text;
             if (!text.StartsWith("---", StringComparison.Ordinal)) return "";
             var end = text.IndexOf("\n---", 3, StringComparison.Ordinal);
@@ -411,6 +450,25 @@ public static class ComponentInventory
             ? (Environment.GetEnvironmentVariable("PATHEXT") ?? ".COM;.EXE;.BAT;.CMD")
                 .Split(';', StringSplitOptions.RemoveEmptyEntries)
             : new[] { "" };
+
+        // 命令名自带 PATHEXT 里的扩展名时（`cmd.exe` / `python.EXE`），先按原名查一次：
+        // 否则 `cmd.exe` 会被拼成 `cmd.exe.EXE`，明明在 PATH 里也判成「不存在」——
+        // /doctor 与 MCP 失败诊断都靠这个函数，误判成「没装」比不检查更误导。
+        if (OperatingSystem.IsWindows()
+            && extensions.Any(e => command.EndsWith(e, StringComparison.OrdinalIgnoreCase)))
+        {
+            foreach (var dir in pathVar.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
+            {
+                try
+                {
+                    if (File.Exists(Path.Combine(dir, command))) return true;
+                }
+                catch
+                {
+                    // 畸形 PATH 项跳过
+                }
+            }
+        }
 
         foreach (var dir in pathVar.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
         {

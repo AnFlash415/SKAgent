@@ -1,0 +1,1 @@
+{"id":"chatcmpl-3","object":"chat.completion","created":1,"model":"syn-model","choices":[{"index":0,"message":{"role":"assistant","content":"摘要完成"},"finish_reason":"stop"}],"usage":{"prompt_tokens":80,"completion_tokens":6,"total_tokens":86}}

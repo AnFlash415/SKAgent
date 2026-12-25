@@ -39,12 +39,12 @@ public static class ShellMode
         return true;
     }
 
-    /// <summary>裸 <c>!</c> 的用法提示。</summary>
+    /// <summary>裸 <c>!</c> 的用法提示（走 <c>~ </c> 提示槽，与斜杠命令的用法行同一条左边界）。</summary>
     public static string Usage
-        => "用法：以 ! 开头直接执行本机命令，如 !git status（输出会进入上下文）。";
+        => CommandOutput.Hint("用法: 以 ! 开头直接执行本机命令，如 !git status（输出会进入上下文）。");
 
     /// <summary>执行前的回显行（让用户知道正在跑什么）。</summary>
-    public static string FormatEcho(string command) => $"  [Shell] $ {command}";
+    public static string FormatEcho(string command) => CommandOutput.Head($"Shell · $ {command}");
 
     /// <summary>
     /// 输出正文：先标准输出、再带标题的错误输出；两者都空时明确写「无输出」。
@@ -60,21 +60,26 @@ public static class ShellMode
             sb.AppendLine(outText);
         if (errText.Length > 0)
         {
-            sb.AppendLine("  [错误输出]");
+            // 只有标题走状态槽：命令自己的输出（stdout/stderr）一律原样，不缩进——
+            // 编译器诊断、diff、表格都靠列位置对齐，挪两列就看不出来了。
+            sb.AppendLine(CommandOutput.Warning("[错误输出]"));
             sb.AppendLine(errText);
         }
         if (sb.Length == 0)
-            sb.AppendLine("  （无输出）");
+            sb.AppendLine(CommandOutput.Hint("（无输出）"));
         return sb.ToString().TrimEnd();
     }
 
     /// <summary>
     /// 终端展示文本：正文 + 退出码非 0 时补一行，便于一眼看出失败。
+    /// 退出码行由调用方补（<see cref="AgentService.TryRunShellAsync"/> 走 <c>CommandOutput.Hint</c>），
+    /// 这里只保留正文，避免同一行在两处各写一份措辞。
     /// </summary>
     public static string FormatOutput(int exitCode, string? stdout, string? stderr)
     {
         var body = FormatBody(stdout, stderr);
-        return exitCode == 0 ? body : body + "\n" + $"  [退出码 {exitCode}]";
+        // 状态槽已经是 `~ `，不再重复 `[退出码]` 这个标签（槽位本身就是标签）。
+        return exitCode == 0 ? body : body + "\n" + CommandOutput.Hint($"退出码 {exitCode}");
     }
 
     /// <summary>

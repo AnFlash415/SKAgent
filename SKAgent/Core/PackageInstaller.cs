@@ -578,9 +578,9 @@ public static class PackageInstaller
                 foreach (var (k, v) in pkg.Headers) headers[k] = v;
                 entry["headers"] = headers;
             }
-            servers.Add(entry);
+            servers.Add((JsonNode)entry);
 
-            File.WriteAllText(path, root.ToJsonString(WriteOptions), new UTF8Encoding(false));
+            AtomicFile.WriteAllText(path, root.ToJsonString(WriteOptions), new UTF8Encoding(false));
             return true;
         }
         catch (Exception ex)

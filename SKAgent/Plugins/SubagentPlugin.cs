@@ -1,9 +1,7 @@
 using System.ComponentModel;
 using System.Text;
 using System.Text.Json;
-using Microsoft.SemanticKernel;
-using Microsoft.SemanticKernel.ChatCompletion;
-using Microsoft.SemanticKernel.Connectors.OpenAI;
+using SKAgent.Llm;
 using SKAgent.Core;
 
 namespace SKAgent.Plugins;
@@ -15,7 +13,8 @@ namespace SKAgent.Plugins;
 /// </summary>
 public sealed class SubagentPlugin
 {
-    private readonly Kernel _kernel;
+    private readonly ToolRegistry _tools;
+    private readonly ChatClient _chat;
     private readonly Func<string?> _skillsDescriptionProvider;
     private readonly Func<string?> _toolsDescriptionProvider;
     private readonly ToolPolicy _policy;
@@ -26,8 +25,14 @@ public sealed class SubagentPlugin
     private readonly int _timeoutSeconds;
     private readonly Func<IReadOnlyList<AgentDefinitionStore.AgentDefinition>> _agentsProvider;
 
-    /// <summary>子代理整体超时的默认值（秒）。</summary>
-    internal const int DefaultTimeoutSeconds = 120;
+    /// <summary>项目根目录（传给子代理，让它不必靠 get_base_path 探路）。</summary>
+    private readonly string? _workingRoot;
+
+    /// <summary>
+    /// 子代理整体超时的默认值（秒）。与 <see cref="AgentSettings.SubagentTimeoutSeconds"/> 一致，
+    /// 且不小于模型请求超时：否则单次请求还在跑，子代理预算就先到期了。
+    /// </summary>
+    internal const int DefaultTimeoutSeconds = 300;
 
     /// <summary>最小超时（秒）：再短连一次模型调用都跑不完，只会白白浪费一次委派。</summary>
     internal const int MinTimeoutSeconds = 10;
@@ -36,7 +41,8 @@ public sealed class SubagentPlugin
     internal const int MaxTimeoutSeconds = 3600;
 
     public SubagentPlugin(
-        Kernel kernel,
+        ToolRegistry tools,
+        ChatClient chat,
         Func<string?> skillsDescriptionProvider,
         Func<string?>? toolsDescriptionProvider = null,
         ToolPolicy? policy = null,
@@ -45,21 +51,24 @@ public sealed class SubagentPlugin
         int maxParallelSubagents = 4,
         Func<IReadOnlyList<AgentDefinitionStore.AgentDefinition>>? agentsProvider = null,
         int maxContextTokens = 0,
-        int subagentTimeoutSeconds = DefaultTimeoutSeconds)
+        int subagentTimeoutSeconds = DefaultTimeoutSeconds,
+        string? workingRoot = null)
     {
-        _kernel = kernel ?? throw new ArgumentNullException(nameof(kernel));
+        _tools = tools ?? throw new ArgumentNullException(nameof(tools));
+        _chat = chat ?? throw new ArgumentNullException(nameof(chat));
         _skillsDescriptionProvider = skillsDescriptionProvider ?? (() => null);
         _toolsDescriptionProvider = toolsDescriptionProvider ?? (() => null);
         _policy = policy ?? ToolPolicy.Unrestricted;
         _hooks = hooks;
         _agentsProvider = agentsProvider ?? (() => []);
+        _workingRoot = string.IsNullOrWhiteSpace(workingRoot) ? null : workingRoot;
         // 0/负数 = 用内置默认 10；服务器端仍夹到 1~50，配置再大也不至于失控
         _defaultMaxSteps = Math.Clamp(defaultMaxSteps > 0 ? defaultMaxSteps : 10, 1, 50);
         // 同时跑的子代理上限：太少失去并行意义，太多会和主会话抢网关配额/记住顺序
         _maxParallel = Math.Clamp(maxParallelSubagents > 0 ? maxParallelSubagents : 4, 1, 16);
         // 上下文预算：与主 Agent 同一个阈值（0 = 不限），子代理超过时省略早期工具结果
         _maxContextTokens = maxContextTokens > 0 ? maxContextTokens : 0;
-        // 整体超时：0/负数 = 用默认 120s；夹取避免「短到跑不完」或「长到像挂死」
+        // 整体超时：0/负数 = 用默认 300s；夹取避免「短到跑不完」或「长到像挂死」
         _timeoutSeconds = Math.Clamp(
             subagentTimeoutSeconds > 0 ? subagentTimeoutSeconds : DefaultTimeoutSeconds,
             MinTimeoutSeconds, MaxTimeoutSeconds);
@@ -81,7 +90,7 @@ public sealed class SubagentPlugin
     /// 委派一个独立子任务给子代理执行。子代理有独立对话上下文，只把最终结论返回。
     /// 适合：需要独立研究/分析/多步搜索的场景，避免干扰主对话上下文。
     /// </summary>
-    [KernelFunction("invoke_subagent")]
+    [Tool("invoke_subagent")]
     [ToolContract("委派子任务给子代理",
         "任务描述必须自包含（目标/输入路径/约束/期望输出/验收标准）；子代理看不到主对话，信息不全会直接指出缺什么。",
         Quiet = true)]
@@ -104,11 +113,11 @@ public sealed class SubagentPlugin
 
         // 入口日志：主 Agent 是否真的调用了委派函数（stderr 与 stdout 分离，便于测试抓取确定性证据）
         Console.Error.WriteLine(
-            $"[Subagent] 主Agent调用 invoke_subagent{(definition is null ? "" : $"（代理 {definition.Name}）")} → {Truncate(task, 80)} (maxSteps={maxSteps})");
+            $"[子代理] 主代理调用 invoke_subagent{(definition is null ? "" : $"（代理 {definition.Name}）")} → {Truncate(task, 80)} (maxSteps={maxSteps})");
 
-        // 子代理从同一 Kernel 取 IChatCompletionService（ModelAwareChatCompletionService），
+        // 子代理从同一 ToolRegistry 取 IChatCompletionService（ModelAwareChatCompletionService），
         // 因此 /model 切换后子代理自动跟随当前模型；命名代理可用 model 字段单独指定。
-        var svc = new SubagentService(_kernel, _policy, _hooks, _maxContextTokens);
+        var svc = new SubagentService(_tools, _chat, _policy, _hooks, _maxContextTokens, _workingRoot);
         var result = await svc.ExecuteAsync(
             task,
             effectivePrompt,
@@ -133,7 +142,7 @@ public sealed class SubagentPlugin
     /// <summary>
     /// 并行委派多个互不依赖的子任务，全部完成后按输入顺序返回各自结论。
     /// </summary>
-    [KernelFunction("invoke_subagents")]
+    [Tool("invoke_subagents")]
     [ToolContract("并行委派多个子任务",
         "只用于彼此独立、可同时进行的子任务；有先后依赖的步骤用 invoke_subagent 逐个来。",
         "tasksJson 必须是 JSON 字符串数组，每个元素都要自包含（目标/输入路径/约束/期望输出/验收标准）。",
@@ -159,7 +168,7 @@ public sealed class SubagentPlugin
         if (maxSteps <= 0) maxSteps = _defaultMaxSteps;
 
         Console.Error.WriteLine(
-            $"[Subagent] 主Agent调用 invoke_subagents{(definition is null ? "" : $"（代理 {definition.Name}）")} → {tasks.Count} 个子任务，最多并行 {_maxParallel} (maxSteps={maxSteps})");
+            $"[子代理] 主代理调用 invoke_subagents{(definition is null ? "" : $"（代理 {definition.Name}）")} → {tasks.Count} 个子任务，最多并行 {_maxParallel} (maxSteps={maxSteps})");
 
         // 每个子代理独立 ChatHistory / 独立系统提示；SemaphoreSlim 控制同时在跑的数量。
         // 结果按下标回填，最后按输入顺序汇总，调用方拿到的顺序与传入顺序一致。
@@ -168,11 +177,15 @@ public sealed class SubagentPlugin
 
         await Task.WhenAll(tasks.Select(async (task, index) =>
         {
-            await gate.WaitAsync();
+            // 取消令牌传给 WaitAsync：Ctrl+C 时排队等信号量的子代理也要立刻退出，
+            // 不能等前面的任务跑完、释放信号量后再偷偷启动。
+            var acquired = false;
+            await gate.WaitAsync(cancellationToken);
+            acquired = true;
             try
             {
-                Console.Error.WriteLine($"[Subagent] #{index + 1} 启动 → {Truncate(task, 60)}");
-                var svc = new SubagentService(_kernel, _policy, _hooks, _maxContextTokens);
+                Console.Error.WriteLine($"[子代理] #{index + 1} 启动 → {Truncate(task, 60)}");
+                var svc = new SubagentService(_tools, _chat, _policy, _hooks, _maxContextTokens, _workingRoot);
                 var result = await svc.ExecuteAsync(
                     task,
                     effectivePrompt,
@@ -192,16 +205,23 @@ public sealed class SubagentPlugin
                     buf.AppendLine($"（执行了 {result.SpentSteps} 步工具调用）\n步骤: {log}");
                 buf.Append(result.Text);
                 outputs[index] = buf.ToString();
-                Console.Error.WriteLine($"[Subagent] #{index + 1} 完成（{result.SpentSteps} 步）");
+                Console.Error.WriteLine($"[子代理] #{index + 1} 完成（{result.SpentSteps} 步）");
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                // 取消向上抛给 Task.WhenAll → 工具调用方，由外层按「中断当前轮」收尾；
+                // 不能把取消伪装成普通子任务失败文本回给主模型。
+                throw;
             }
             catch (Exception ex)
             {
                 outputs[index] = $"（子任务执行失败: {ex.Message}）";
-                Console.Error.WriteLine($"[Subagent] #{index + 1} 失败: {ex.Message}");
+                Console.Error.WriteLine($"[子代理] #{index + 1} 失败: {ex.Message}");
             }
             finally
             {
-                gate.Release();
+                // WaitAsync 取消时没有获得信号量，不能 Release（否则 SemaphoreFullException）
+                if (acquired) gate.Release();
             }
         }));
 

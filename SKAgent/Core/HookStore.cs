@@ -1,5 +1,6 @@
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using SKAgent.Plugins;
 
@@ -80,20 +81,20 @@ public static class HookStore
         {
             var dir = Path.GetDirectoryName(path);
             if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-            var payload = new
+            var hooks = new JsonArray();
+            foreach (var r in rules ?? Enumerable.Empty<HookRule>())
             {
-                version = CurrentVersion,
-                hooks = (rules ?? Enumerable.Empty<HookRule>()).Select(r => new
+                hooks.Add((JsonNode)new JsonObject
                 {
-                    @event = r.Event,
-                    matcher = r.Matcher,
-                    command = r.Command,
-                    timeoutSeconds = r.TimeoutSeconds,
-                }).ToList(),
-            };
-            // "event" 是 C# 关键字，用 JsonNamingPolicy 反而别扭，这里直接拼匿名对象 + Dictionary
-            var json = JsonSerializer.Serialize(payload, new JsonSerializerOptions { WriteIndented = true });
-            File.WriteAllText(path, json, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+                    ["event"] = r.Event,
+                    ["matcher"] = r.Matcher,
+                    ["command"] = r.Command,
+                    ["timeoutSeconds"] = r.TimeoutSeconds,
+                });
+            }
+            var payload = new JsonObject { ["version"] = CurrentVersion, ["hooks"] = hooks };
+            var json = payload.ToJsonString(new JsonSerializerOptions { WriteIndented = true });
+            AtomicFile.WriteAllText(path, json, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
             return true;
         }
         catch (Exception)

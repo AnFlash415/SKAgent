@@ -12,6 +12,7 @@
          非递归写法会静默漏掉子目录里的源文件，表现为 E2E 里「类型找不到」而主项目构建正常。 -->
     <Compile Include="..\SKAgent\Core\**\*.cs" LinkBase="SKAgent/Core" />
     <Compile Include="..\SKAgent\Plugins\**\*.cs" LinkBase="SKAgent/Plugins" />
+    <Compile Include="..\SKAgent\Llm\**\*.cs" LinkBase="SKAgent/Llm" />
   </ItemGroup>
 
   <ItemGroup>
@@ -21,10 +22,17 @@
     <None Include="..\SKAgent\Tool\**\*" LinkBase="Tool" CopyToOutputDirectory="PreserveNewest" />
     <!-- 复制知识库目录（每分类一个 .md），让网关对话测试能读到真实知识分类 -->
     <None Include="..\SKAgent\Knowledge\**\*" LinkBase="Knowledge" CopyToOutputDirectory="PreserveNewest" />
+    <!-- 会话回放夹具（合成的 JSONL，不含真实会话内容）：SessionTimeline 回放用例按文件读取。
+         项目目录内的文件已是默认 None 项，这里用 Update 只补复制属性，避免重复项。 -->
+    <None Update="Fixtures\**\*" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
   <ItemGroup>
-    <PackageReference Include="Microsoft.SemanticKernel" Version="1.80.1" />
     <PackageReference Include="ModelContextProtocol" Version="2.2.0" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- 编入的 SKAgent 源文件同样依赖工具注册源生成器（用例里的探针工具也由它生成） -->
+    <ProjectReference Include="..\SKAgent.Generators\SKAgent.Generators.csproj" OutputItemType="Analyzer" ReferenceOutputAssembly="false" />
   </ItemGroup>
 </Project>

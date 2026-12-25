@@ -1,5 +1,6 @@
 using System.Reflection;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using SKAgent.Plugins;
 
 namespace SKAgent.Core;
@@ -15,7 +16,6 @@ namespace SKAgent.Core;
 ///   - **只覆盖文件里实际写了的字段**，没写的保持上一层的值（不会把未出现的字段打回默认值）；
 ///   - 字段名大小写不敏感，兼容直接写顶层字段或包一层 <c>{"AgentSettings": {...}}</c>；
 ///   - 数组（AllowedTools / DeniedTools / Models / Hooks …）是**整体替换**，不做逐项合并；
-///   - <c>ProjectRoot</c> 不可覆盖——它决定 WorkingRoot，而本文件正是从 WorkingRoot 下读取的；
 ///   - 坏 JSON / 类型不符只影响该层（该字段被忽略），启动不失败；
 ///   - 加载哪些层由 <see cref="SettingSources"/> 决定（<c>--setting-sources</c>）：
 ///     **默认只加载项目 + 本地**；用户级默认关闭，因为 <c>~/.claude/settings.json</c> 通常属于
@@ -75,12 +75,44 @@ public static class SettingsLayers
     /// </summary>
     public static string ResolveUserSettingsPath(string? userHome = null)
     {
-        var home = string.IsNullOrWhiteSpace(userHome)
-            ? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)
-            : userHome;
+        var home = UserHomeDirectory(userHome);
         return string.IsNullOrWhiteSpace(home)
             ? ""
             : Path.Combine(home, UserDirName, ProjectFileName);
+    }
+
+    /// <summary>用户主目录：显式传入优先，否则取系统主目录（再退回 USERPROFILE / HOME）。</summary>
+    private static string? UserHomeDirectory(string? userHome)
+    {
+        var home = string.IsNullOrWhiteSpace(userHome)
+            ? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)
+            : userHome;
+        if (string.IsNullOrWhiteSpace(home))
+            home = Environment.GetEnvironmentVariable("USERPROFILE")
+                   ?? Environment.GetEnvironmentVariable("HOME");
+        return string.IsNullOrWhiteSpace(home) ? null : home;
+    }
+
+    /// <summary>
+    /// 用户级技能目录（<c>~/.claude/skills</c>，Claude Code 跨项目技能）：与
+    /// <see cref="ResolveUserSettingsPath"/> 同一套主目录解析。优先级：
+    /// 显式 <paramref name="claudeConfigDir"/>（便携版 Claude Code 的配置目录）→ 显式
+    /// <paramref name="userHome"/> → 环境变量 <c>CLAUDE_CONFIG_DIR</c> → 系统主目录。
+    /// 只返回路径，是否存在由调用方判断（枚举时本来就会检查）。
+    /// </summary>
+    public static string ResolveUserSkillsDir(string? userHome = null, string? claudeConfigDir = null)
+    {
+        var configDir = !string.IsNullOrWhiteSpace(claudeConfigDir)
+            ? claudeConfigDir
+            : string.IsNullOrWhiteSpace(userHome)
+                ? Environment.GetEnvironmentVariable("CLAUDE_CONFIG_DIR")
+                : null;
+        if (!string.IsNullOrWhiteSpace(configDir))
+            return Path.Combine(configDir.Trim(), "skills");
+        var home = UserHomeDirectory(userHome);
+        return string.IsNullOrWhiteSpace(home)
+            ? ""
+            : Path.Combine(home, UserDirName, "skills");
     }
 
     /// <summary>
@@ -130,23 +162,31 @@ public static class SettingsLayers
         return names.Count == 0 ? "（无）" : string.Join("+", names);
     }
 
-    /// <summary>允许被覆盖的字段缓存（排除 ProjectRoot：它决定了去哪里找本文件）。</summary>
+    /// <summary>允许被覆盖的字段缓存。</summary>
     private static readonly Dictionary<string, PropertyInfo> Overridable = typeof(AgentSettings)
         .GetProperties(BindingFlags.Public | BindingFlags.Instance)
-        .Where(p => p.CanWrite && p.Name != nameof(AgentSettings.ProjectRoot))
+        .Where(p => p.CanWrite)
         .GroupBy(p => p.Name, StringComparer.OrdinalIgnoreCase)
         .ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
 
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
         PropertyNameCaseInsensitive = true,
+        // 枚举按名字读：settings.json 里 McpServers 是
+        // { "Transport": "stdio", ... }——这是 appsettings 与 mcp.json 两处的既有写法
+        // （配置绑定 Configuration.Bind 与 mcp.json 解析器都认字符串）。缺这个转换器时
+        // JsonSerializer 只接受数字，整个 McpServers 字段解析失败 → 被当成「类型与当前配置
+        // 不符」静默跳过，用户改的 MCP 配置一条都不生效，且提示看起来像是他自己写错。
+        // 泛型版转换器（非泛型版 AOT 不可用）；设置里目前只有这一个枚举，新增枚举字段要在这里补一个
+        Converters = { new JsonStringEnumConverter<McpTransportType>(JsonNamingPolicy.CamelCase) },
+        TypeInfoResolver = AppJsonContext.Default,
     };
 
     /// <summary>可被设置层覆盖的字段名（CLR 名，按字母序；<c>/config list</c> 用）。</summary>
     public static IReadOnlyList<string> OverridableNames =>
         Overridable.Keys.OrderBy(k => k, StringComparer.OrdinalIgnoreCase).ToList();
 
-    /// <summary>按名字（大小写不敏感）查找可覆盖字段；<see cref="AgentSettings.ProjectRoot"/> 不在其中。</summary>
+    /// <summary>按名字（大小写不敏感）查找可覆盖字段。</summary>
     public static bool TryGetOverridable(string? name, out PropertyInfo property)
     {
         if (!string.IsNullOrWhiteSpace(name) && Overridable.TryGetValue(name.Trim(), out var found))
@@ -302,18 +342,37 @@ public static class SettingsLayers
                 }
                 try
                 {
-                    var value = JsonSerializer.Deserialize(property.Value.GetRawText(), target.PropertyType, JsonOptions);
+                    var value = JsonSerializer.Deserialize(property.Value.GetRawText(), JsonOptions.GetTypeInfo(target.PropertyType));
                     target.SetValue(settings, value);
                     applied.Add(target.Name);
                 }
                 catch (Exception ex)
                 {
-                    ignored.Add($"{property.Name}（{ex.Message}）");
+                    // 不把 JsonException 原文打到终端：那是一长串英文类型名 +
+                    // 「LineNumber: 0 | BytePositionInLine: 1.」，对用户没有任何可操作信息。
+                    // 真实项目的 .claude/settings.json 里 hooks 是 Claude Code 的「事件 → 命令数组」
+                    // 对象，与我们的 List<ToolHookConfig> 不同形，而钩子另有独立解析器
+                    // （PluginManifest.ParseHooksJson）负责加载，这里的忽略只是兼容读的副产物。
+                    // 原文仍写进 --debug 的 settings 类别，需要排查时查得到。
+                    ignored.Add($"{property.Name}（{IgnoreReason(property.Name)}）");
+                    DebugLog.Write(DebugLog.Category.Settings,
+                        $"{path} 字段 {property.Name} 无法应用（{ex.Message}），已忽略");
                 }
             }
             return new LayerResult(path, true, applied, ignored, null);
         }
     }
+
+    /// <summary>
+    /// 字段类型不符时给用户看的一句话原因（不暴露 JsonException 原文）。
+    /// <c>hooks</c> 在 Claude Code 的 settings.json 里是「事件 → 命令数组」对象，
+    /// 与我们的 <c>List&lt;ToolHookConfig&gt;</c> 不同形；它由
+    /// <see cref="PluginManifest.ParseHooksJson"/> 单独加载，这里忽略只是兼容读的副产物。
+    /// </summary>
+    private static string IgnoreReason(string name)
+        => name.Equals("hooks", StringComparison.OrdinalIgnoreCase)
+            ? "Claude Code 专用格式，钩子由独立解析器加载，不影响生效"
+            : "类型与当前配置不符，已跳过";
 
     /// <summary>单层结果的一行描述（启动提示用）。</summary>
     public static string Describe(LayerResult layer, string workingRoot)
@@ -326,8 +385,18 @@ public static class SettingsLayers
         var text = layer.Applied.Count > 0
             ? $"覆盖 {string.Join("、", layer.Applied)}"
             : "没有可覆盖的字段";
-        if (layer.Ignored.Count > 0)
-            text += $"；忽略 {string.Join("、", layer.Ignored)}";
+        // Ignored 有两种来源，文案必须分开：① 裸名字 = 本程序不认识的键（Claude Code 自己的
+        // backup/rules/skills 等，跳过即可）；② 带括号 = 类型/格式与当前配置不同形。
+        // 旧版一律写「忽略」，而 hooks 正属于第二种且实际由 PluginManifest 独立加载并正常工作，
+        // 用户看到「忽略 hooks」会以为钩子坏了。现在只对第二种给出具体原因。
+        var unknown = new List<string>();
+        var skipped = new List<string>();
+        foreach (var item in layer.Ignored)
+            (item.Contains('（') ? skipped : unknown).Add(item);
+        if (unknown.Count > 0)
+            text += $"；未识别的键 {string.Join("、", unknown)}";
+        if (skipped.Count > 0)
+            text += $"；未应用 {string.Join("、", skipped)}";
         return $"{name} {text}";
     }
 
@@ -349,7 +418,7 @@ public static class SettingsLayers
                 return $"{name} 读取失败（{l.Error}）";
             var text = $"{name} 覆盖 {l.Applied.Count} 项";
             if (l.Ignored.Count > 0)
-                text += $"、忽略 {l.Ignored.Count} 项";
+                text += $"、{l.Ignored.Count} 项未应用（详情见启动日志）";
             return text;
         });
         return string.Join("；", parts);

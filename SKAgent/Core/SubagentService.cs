@@ -1,18 +1,16 @@
 using System.Diagnostics;
 using System.Text;
-using Microsoft.SemanticKernel;
-using Microsoft.SemanticKernel.ChatCompletion;
-using Microsoft.SemanticKernel.Connectors.OpenAI;
+using SKAgent.Llm;
 
 namespace SKAgent.Core;
 
 /// <summary>
 /// 子代理（Subagent）服务：为「委派型任务」提供隔离的子对话循环。
-/// 与主 Agent 复用同一个 Kernel（共享工具插件），但使用独立的 ChatHistory 与系统提示，
+/// 与主 Agent 复用同一个 ToolRegistry（共享工具插件）与 ChatClient，但使用独立的 ChatHistory 与系统提示，
 /// 派生子对话执行后仅把最终结果返回给主 Agent，互不污染上下文。
 ///
 /// 设计要点（对标 Claude Code 的子代理模型）：
-///  - 手动工具循环：FunctionChoiceBehavior.Auto(autoInvoke: false) + 手动执行工具，
+///  - 手动工具循环：ToolChoice.Auto(工具子集) + 手动执行工具，
 ///    从而可以限制最大步数 MaxSteps，避免失控死循环；
 ///  - 递归防护：子代理的工具集合中排除 SubagentPlugin 的 invoke_subagent，
 ///    禁止子代理再派生子代理；
@@ -20,8 +18,8 @@ namespace SKAgent.Core;
 /// </summary>
 public sealed class SubagentService
 {
-    private readonly Kernel _kernel;
-    private readonly IChatCompletionService _chat;
+    private readonly ToolRegistry _tools;
+    private readonly ChatClient _chat;
     private readonly ToolPolicy _policy;
     private readonly ToolHookRunner _hooks;
     private readonly int _maxContextTokens;
@@ -39,15 +37,27 @@ public sealed class SubagentService
     /// <param name="policy">工具权限策略（与主 Agent 共用；为 null 时不限制）。</param>
     /// <param name="hooks">工具钩子（与主 Agent 共用；为 null 时不启用）。</param>
     /// <param name="maxContextTokens">上下文预算（与主 Agent 同一阈值；0 表示不限制）。</param>
+    /// <param name="workingRoot">
+    /// 项目根目录。子代理有独立上下文（看不到主对话的系统提示），所以工作目录要单独给它——
+    /// 否则它也会为了知道自己在哪而先调一次 <c>get_base_path</c>。null 表示不注入。
+    /// </param>
     public SubagentService(
-        Kernel kernel, ToolPolicy? policy = null, ToolHookRunner? hooks = null, int maxContextTokens = 0)
+        ToolRegistry tools, ChatClient chat, ToolPolicy? policy = null, ToolHookRunner? hooks = null,
+        int maxContextTokens = 0, string? workingRoot = null)
     {
-        _kernel = kernel ?? throw new ArgumentNullException(nameof(kernel));
-        _chat = _kernel.GetRequiredService<IChatCompletionService>();
+        _tools = tools ?? throw new ArgumentNullException(nameof(tools));
+        _chat = chat ?? throw new ArgumentNullException(nameof(chat));
         _policy = policy ?? ToolPolicy.Unrestricted;
         _hooks = hooks ?? new ToolHookRunner(null, Directory.GetCurrentDirectory());
         _maxContextTokens = maxContextTokens > 0 ? maxContextTokens : 0;
+        WorkingRoot = string.IsNullOrWhiteSpace(workingRoot) ? null : workingRoot;
     }
+
+    /// <summary>
+    /// 项目根目录（注入子代理系统提示用）。子代理看不到主对话的系统提示，
+    /// 主提示里那节【工作目录】传不过去，所以这里单独带一份。
+    /// </summary>
+    internal string? WorkingRoot { get; }
 
     /// <summary>
     /// 以隔离的子对话执行一个委派任务。
@@ -77,9 +87,23 @@ public sealed class SubagentService
         maxSteps = Math.Clamp(maxSteps, 1, 50);
         _failureGuard.Reset();
 
+        // 子代理有独立上下文，看不到主对话上文：read_file 的「内容未变」去重要在委派期间失效，
+        // 否则主 Agent 读过的文件在子代理这里会被判成「内容未变」而根本没读到（正确性问题）。
+        using var _delegation = Plugins.FileSystemPlugin.EnterDelegation();
+        // 长耗时工具（wait_command）的「让位」同样要在委派期间抑制：让位的前提是**主循环下一步
+        // 会把消息注入当前轮**，而子代理没有那个注入点——排队消息属于主 Agent 的输入，它看不到。
+        // 让位在这里只会把等待白切成碎片，最后仍要等满；工作流节点走同一个执行器，一并覆盖。
+        using var _yieldSuppress = MidTurnInput.Suppress();
+        // view_image 的图片走「主循环批结束后取走」的进程级通道：子代理有独立上下文、工具回执里
+        // 也不带图，不清的话它读的图会随主循环下一次取图混进**主对话**。执行前后各清一次：
+        // 前一次防残留，后一次把子代理自己读到的图丢掉（它的结论文字里会描述画面，这就够了）。
+        Plugins.ImagePlugin.DiscardPending();
+
         // 所有返回点统一走这里：[subagentStop 钩子] 只观察，输出打到 stderr（不污染主终端）。
         async Task<SubagentResult> FinishAsync(SubagentResult result, string reason)
         {
+            // 子代理读过的图片不进主对话（见 ExecuteAsync 开头 DiscardPending 的说明）。
+            Plugins.ImagePlugin.DiscardPending();
             if (_hooks.HasEvent(ToolHookRunner.SubagentStop))
             {
                 var note = await _hooks.RunObservingAsync(ToolHookRunner.SubagentStop, agentName ?? "",
@@ -90,7 +114,7 @@ public sealed class SubagentService
                         ["AGENT_REASON"] = reason,
                     }, CancellationToken.None); // 收尾钩子不受子代理超时影响
                 if (!string.IsNullOrWhiteSpace(note))
-                    Console.Error.WriteLine($"[Subagent] 钩子输出 subagentStop: {note}");
+                    Console.Error.WriteLine($"[子代理] 钩子输出 subagentStop: {note}");
             }
             return result;
         }
@@ -115,17 +139,18 @@ public sealed class SubagentService
         }
 
         var history = new ChatHistory();
-        history.Add(BuildSystemMessage(systemPrompt, skillsDescription, toolsDescription, toolFilter));
+        history.Add(BuildSystemMessage(systemPrompt, skillsDescription, toolsDescription, toolFilter, WorkingRoot));
         history.Add(new ChatMessageContent(AuthorRole.User, task));
 
-        // 子代理可用工具：复用主 Kernel 全部插件，但排除「子代理再派生子代理」
+        // 子代理可用工具：复用主 ToolRegistry 全部插件，但排除「子代理再派生子代理」
         var tools = GetSubagentTools(toolFilter);
 
-        var settings = new OpenAIPromptExecutionSettings
+        var settings = new ChatRequestOptions
         {
-            // autoInvoke: false → 手动控制工具调用，便于限制步数
-            FunctionChoiceBehavior = FunctionChoiceBehavior.Auto(tools, autoInvoke: false),
-            Temperature = 0.3f,
+            // 只下发工具定义，调用由下面的循环手动执行，便于限制步数
+            ToolChoice = ToolChoice.Auto(tools),
+            Tools = _tools,
+            Temperature = 0.3,
         };
 
         var steps = 0;
@@ -146,11 +171,8 @@ public sealed class SubagentService
                 {
                     history.Add(new ChatMessageContent(AuthorRole.User,
                         "你已达到本子任务允许的最大步骤数。请立即基于已有信息给出最终结论，不要调用任何工具。"));
-                    settings = new OpenAIPromptExecutionSettings
-                    {
-                        FunctionChoiceBehavior = FunctionChoiceBehavior.None(),
-                        Temperature = 0.3f,
-                    };
+                    // 强制收尾只回文本：不带工具表（见 ChatRequestOptions.TextOnly）。
+                    settings = ChatRequestOptions.TextOnly(temperature: 0.3);
                 }
 
                 // 上下文预算：子代理同样会跑多步、每一步都可能读到上万字符的工具结果，
@@ -163,9 +185,14 @@ public sealed class SubagentService
                     if (used > _maxContextTokens)
                     {
                         var pruned = PruneOldToolResults(history, _maxContextTokens);
+                        // 这里拿**原始估算单位**直接跟 token 预算比：字符估算对中文高估 1.3–1.9 倍，
+                        // 所以会在真实用量到五六成时就开压。方向是保守的（宁可早压，不会撑爆窗口），
+                        // 子代理又没有主会话那套按 prompt_tokens 校准的样本，刻意不套用主会话的比值
+                        // （两边的工具定义与系统提示结构不同，比值不可迁移）。文案要说清两个数不同口径，
+                        // 否则读日志的人会以为「48,609 已经接近 120,000」。
                         Console.Error.WriteLine(
-                            $"[Subagent] 上下文 {used:N0} 单位超过预算 {_maxContextTokens:N0}，"
-                            + $"已省略 {pruned} 条早期工具结果（现在 {ContextEstimator.History(history):N0}）");
+                            $"[子代理] 上下文估算 {used:N0} 单位（按字符折算，比真实 token 偏高）达到预算 {_maxContextTokens:N0} token，"
+                            + $"已省略 {pruned} 条早期工具结果（现在 {ContextEstimator.History(history):N0} 单位）");
                     }
                 }
 
@@ -186,7 +213,7 @@ public sealed class SubagentService
                     if (_maxContextTokens <= 0 || ContextEstimator.History(history) > _maxContextTokens)
                         droppedOverflow = AgentService.DropOldestForOverflow(history, keepLast: 2);
                     Console.Error.WriteLine(
-                        $"[Subagent] 上下文超窗（{AgentService.SummarizeException(ex)}）："
+                        $"[子代理] 上下文超窗（{AgentService.SummarizeException(ex)}）："
                         + $"省略 {prunedOverflow} 条工具结果、丢弃 {droppedOverflow} 条最旧消息后重试");
                     response = await CompleteAsync(model, history, settings, ct);
                 }
@@ -196,7 +223,7 @@ public sealed class SubagentService
                     // 修一次再试一次；改不动就把原异常抛出去，让主代理看到真实原因。
                     var report = HistorySanitizer.Sanitize(history);
                     if (!report.Changed) throw;
-                    Console.Error.WriteLine($"[Subagent] 网关拒绝请求，已修正历史（{report.Describe()}）后重试");
+                    Console.Error.WriteLine($"[子代理] 网关拒绝请求，已修正历史（{report.Describe()}）后重试");
                     response = await CompleteAsync(model, history, settings, ct);
                 }
                 DebugLog.Write(DebugLog.Category.Gateway,
@@ -208,11 +235,13 @@ public sealed class SubagentService
 
                 // 输出截断（finish_reason=length / max_tokens）：与主 Agent 同一套判定。
                 // 子代理的结论会整段回给主代理，半句话被当成完整结论危害更大。
-                var finishReason = OutputTruncation.TryGetFinishReason(response.Metadata);
+                var finishReason = response.FinishReason;
+                var interrupted = response.Interrupted;
                 var truncation = OutputTruncation.Decide(
-                    finishReason, calls.Count > 0, truncationContinuations);
+                    finishReason, calls.Count > 0, truncationContinuations, interrupted: interrupted);
                 if (truncation == TruncationAction.WarnToolArgs)
-                    Console.Error.WriteLine("[Subagent] " + OutputTruncation.ToolArgsNotice(finishReason).TrimStart());
+                    Console.Error.WriteLine("[子代理] "
+                        + OutputTruncation.ToolArgsNotice(finishReason, interrupted).TrimStart());
 
                 if (calls.Count == 0)
                 {
@@ -222,7 +251,8 @@ public sealed class SubagentService
                     if (!string.IsNullOrWhiteSpace(text) && truncation != TruncationAction.Continue)
                     {
                         if (truncation == TruncationAction.DeliverWithWarning)
-                            Console.Error.WriteLine("[Subagent] " + OutputTruncation.DeliverNotice(truncationContinuations).TrimStart());
+                            Console.Error.WriteLine("[子代理] "
+                                + OutputTruncation.DeliverNotice(truncationContinuations, interrupted).TrimStart());
                         if (assembledReply.Length > 0)
                         {
                             assembledReply.Append(text);
@@ -238,11 +268,14 @@ public sealed class SubagentService
                     if (!string.IsNullOrWhiteSpace(text) && truncation == TruncationAction.Continue)
                     {
                         truncationContinuations++;
-                        Console.Error.WriteLine("[Subagent] " + OutputTruncation.ContinueNotice(
-                            finishReason, truncationContinuations, OutputTruncation.DefaultMaxContinuations).TrimStart());
+                        Console.Error.WriteLine("[子代理] " + OutputTruncation.ContinueNotice(
+                            finishReason, truncationContinuations, OutputTruncation.DefaultMaxContinuations,
+                            interrupted).TrimStart());
                         assembledReply.Append(text);
                         history.Add(new ChatMessageContent(AuthorRole.Assistant, text));
-                        history.Add(new ChatMessageContent(AuthorRole.User, OutputTruncation.ContinuePrompt));
+                        history.Add(new ChatMessageContent(AuthorRole.User, interrupted
+                            ? OutputTruncation.InterruptedContinuePrompt
+                            : OutputTruncation.ContinuePrompt));
                         continue;
                     }
 
@@ -271,12 +304,12 @@ public sealed class SubagentService
                 // 排查「它为什么去读那个文件」时有据可查（此前这段文字被直接丢掉）。
                 var narration = response.Content ?? string.Empty;
                 if (!string.IsNullOrWhiteSpace(narration))
-                    Console.Error.WriteLine($"[Subagent] 说明: {DebugLog.Clamp(narration.Trim(), 500)}");
+                    Console.Error.WriteLine($"[子代理] 说明: {DebugLog.Clamp(narration.Trim(), 500)}");
 
                 // 逐一执行工具调用（允许并行）
                 var stepsBefore = steps;
                 // 工具名容错：每轮重建清单（MCP 可热增删），与主 Agent 共用同一套 ToolNameResolver。
-                var callCatalog = ToolNameResolver.Catalog(_kernel);
+                var callCatalog = ToolNameResolver.Catalog(_tools);
                 foreach (var rawCall in calls)
                 {
                     ct.ThrowIfCancellationRequested();
@@ -293,9 +326,12 @@ public sealed class SubagentService
                         ToolNameResolver.ReplaceInMessage(response, rawCall, call);
                         if (ToolNameResolver.RepairNotice(
                                 rawCall.PluginName, rawCall.FunctionName, callResolution) is { } notice)
-                            Console.Error.WriteLine($"[Subagent] {notice}");
+                            Console.Error.WriteLine($"[子代理] {notice}");
                     }
 
+                    // 参数不做「还原」（与主 Agent 同一套理由）：线上参数值是字符串，
+                    // 绑定器已按声明类型大小写不敏感地反序列化，改写历史只会让各道闸门
+                    // 与模型返回的原文不一致。
                     lastStepInfo.AppendLine($"第 {steps} 步: {call.PluginName}.{call.FunctionName}");
 
                     // 解析不了：不真调用，给出可读原因（算一次失败），模型下一轮改对写法。
@@ -303,7 +339,7 @@ public sealed class SubagentService
                     {
                         var reason = ToolNameResolver.Describe(
                             callResolution, ToolNameResolver.FunctionNames(callCatalog));
-                        Console.Error.WriteLine($"[Subagent] 工具名无法解析: {reason}");
+                        Console.Error.WriteLine($"[子代理] 工具名无法解析: {reason}");
                         history.Add(new FunctionResultContent(call, reason).ToChatMessage());
                         continue;
                     }
@@ -326,7 +362,7 @@ public sealed class SubagentService
                     if (isSubagentCall)
                     {
                         resultText = "递归委派被禁用：子代理（subagent）不能再调用 SubagentPlugin.invoke_subagent 派生子代理。请用你现有的其它工具直接完成子任务，并在下一步给出最终结论。";
-                        Console.Error.WriteLine($"[Subagent] 拦截递归委派: {callLabel}");
+                        Console.Error.WriteLine($"[子代理] 拦截递归委派: {callLabel}");
                         history.Add(new FunctionResultContent(call, resultText).ToChatMessage());
                         continue;
                     }
@@ -335,7 +371,7 @@ public sealed class SubagentService
                     if (toolFilter is not null && !toolFilter.Contains(fnName))
                     {
                         var deny = $"该子代理只允许使用以下工具: {string.Join("、", toolFilter)}。禁止调用 {callLabel}，请改用允许的工具或在下一步直接给出结论。";
-                        Console.Error.WriteLine($"[Subagent] 白名单拦截 {callLabel}");
+                        Console.Error.WriteLine($"[子代理] 白名单拦截 {callLabel}");
                         history.Add(new FunctionResultContent(call, deny).ToChatMessage());
                         continue;
                     }
@@ -344,8 +380,21 @@ public sealed class SubagentService
                     // 传 call.Arguments → 参数级规则（如 run_command(git commit:*)）在子代理里同样生效
                     if (!_policy.IsAllowed(fnName, call.Arguments, out var denial))
                     {
-                        Console.Error.WriteLine($"[Subagent] 拦截 {callLabel}: {denial}");
+                        Console.Error.WriteLine($"[子代理] 拦截 {callLabel}: {denial}");
                         history.Add(new FunctionResultContent(call, denial).ToChatMessage());
+                        continue;
+                    }
+
+                    // 本轮工具集核对（与主 Agent 同一道闸门）：达到步数上限后请求改成 TextOnly，
+                    // 工具表只剩占位工具——网关忽略 tool_choice、或模型照旧凭记忆调用时，
+                    // 此前照样执行，等于「强制收尾」只是一句劝说（实测同一缺陷在主循环白跑过 127 秒的 pip install）。
+                    // 排在权限之后：被用户禁用的工具该报「已拦截」，不是「本轮未开放」。
+                    if (ToolOfferGuard.Denial(fnName, ToolOfferGuard.Offered(settings.ToolChoice?.Functions))
+                        is { } notOffered)
+                    {
+                        Console.Error.WriteLine($"[子代理] 本轮未开放 {callLabel}");
+                        history.Add(new FunctionResultContent(call, notOffered).ToChatMessage());
+                        _failureGuard.Record(call, failed: true);
                         continue;
                     }
 
@@ -356,46 +405,47 @@ public sealed class SubagentService
                         var pre = await _hooks.RunPreAsync(fnName, argsJson, ct);
                         if (!pre.Allowed)
                         {
-                            Console.Error.WriteLine($"[Subagent] 钩子阻断 {callLabel}: {pre.Message}");
+                            Console.Error.WriteLine($"[子代理] 钩子阻断 {callLabel}: {pre.Message}");
                             history.Add(new FunctionResultContent(call, pre.Message).ToChatMessage());
                             continue;
                         }
                         if (pre.Message.Length > 0)
-                            Console.Error.WriteLine($"[Subagent] 钩子提示 {callLabel}: {pre.Message}");
+                            Console.Error.WriteLine($"[子代理] 钩子提示 {callLabel}: {pre.Message}");
                     }
 
                     // 重复失败护栏（与主 Agent 同规则）：同一签名已失败到上限就不再真实执行，
                     // 省下的步数留给其它思路。返回的可读原因同样进历史，模型知道为什么被拦。
                     if (_failureGuard.BlockReason(call) is { } blocked)
                     {
-                        Console.Error.WriteLine($"[Subagent] 拦截 {callLabel}: 重复失败（同一调用已失败 {ToolFailureGuard.BlockAtIdenticalFailures} 次）");
+                        Console.Error.WriteLine($"[子代理] 拦截 {callLabel}: 重复失败（同一调用已失败 {ToolFailureGuard.BlockAtIdenticalFailures} 次）");
                         history.Add(new FunctionResultContent(call, blocked).ToChatMessage());
                         continue;
                     }
 
                     // 展示子代理“打开了什么 + 用时”（子代理日志走 stderr，不与主 Agent 的 stdout 计时冲突）
                     var dwell = Stopwatch.StartNew();
-                    DebugLog.Write(DebugLog.Category.Tool, $"→ subagent {callLabel} ({FormatTargetForSub(call)})");
+                    DebugLog.Write(DebugLog.Category.Tool, $"→ 子代理 {callLabel} ({FormatTargetForSub(call)})");
                     try
                     {
                         // InvokeAsync 直接返回 FunctionResultContent（含函数执行结果）
-                        var resultContent = await call.InvokeAsync(_kernel, ct);
+                        // 与主 Agent 同口径：模型传了未声明的参数时在尾部追加警告（绑定器静默忽略）
+                        var resultContent = await UnknownToolArgs.InvokeAsync(_tools, call, ct);
                         resultText = resultContent.Result?.ToString() ?? "(无内容)";
                         dwell.Stop();
 
                         // 失败识别 + 护栏 + 自助诊断：与主 Agent 完全同一套口径，
                         // 否则委派出去的任务会在同一个坏写法上原地打转到步数耗尽。
                         var failed = ToolFailure.IsFailure(call, resultText);
-                        if (_failureGuard.Record(call, failed) is { } guardHint)
+                        if (_failureGuard.Record(call, failed, resultText) is { } guardHint)
                             resultText += guardHint;
                         if (failed && FailureHint.Suffix(resultText) is { } advice)
                             resultText += advice;
 
                         DebugLog.Write(DebugLog.Category.Tool,
-                            $"← subagent {callLabel} {(failed ? "失败" : "OK")} {dwell.ElapsedMilliseconds}ms {resultText.Length} 字符");
+                            $"← 子代理 {callLabel} {(failed ? "失败" : "成功")} {dwell.ElapsedMilliseconds}ms {resultText.Length} 字符");
                         Console.Error.WriteLine(failed
-                            ? $"[Subagent] 调用 → {callLabel} ({FormatTargetForSub(call)}) | 用时 {FormatElapsedForSub(dwell.Elapsed)} | 失败: {ToolFailure.Summary(resultText)}"
-                            : $"[Subagent] 调用 → {callLabel} ({FormatTargetForSub(call)}) | 用时 {FormatElapsedForSub(dwell.Elapsed)} | 结果: {Truncate(resultText, 120)}");
+                            ? $"[子代理] 调用 → {callLabel} ({FormatTargetForSub(call)}) | 用时 {FormatElapsedForSub(dwell.Elapsed)} | 失败: {ToolFailure.Summary(resultText)}"
+                            : $"[子代理] 调用 → {callLabel} ({FormatTargetForSub(call)}) | 用时 {FormatElapsedForSub(dwell.Elapsed)} | 结果: {Truncate(resultText, 120)}");
 
                         // 与主 Agent 同一套上下文预算：大结果只保留头尾，避免子代理几步就把自己的
                         // 历史撑爆（钩子与日志仍拿完整文本）。
@@ -403,19 +453,26 @@ public sealed class SubagentService
                         var budget = ToolResultBudget.Apply(resultText);
                         history.Add(new FunctionResultContent(call, budget.Text).ToChatMessage());
                         if (budget.Truncated)
-                            Console.Error.WriteLine($"[Subagent] {ToolResultBudget.ConsoleLine(budget.Omitted).TrimStart()}");
+                            Console.Error.WriteLine($"[子代理] {ToolResultBudget.ConsoleLine(budget.Omitted).TrimStart()}");
                         if (_hooks.HasHooks)
                         {
                             var post = await _hooks.RunPostAsync(fnName, argsJson, resultText, ct);
                             if (post.Length > 0)
-                                Console.Error.WriteLine($"[Subagent] 钩子输出 {callLabel}: {post}");
+                                Console.Error.WriteLine($"[子代理] 钩子输出 {callLabel}: {post}");
                         }
+                    }
+                    catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                    {
+                        // 取消/超时不是工具失败：抛给外层 catch 统一收尾（超时抢救 / 已取消），
+                        // 不能往 history 里塞一条伪造的「调用失败」结果。
+                        throw;
                     }
                     catch (Exception ex)
                     {
                         // 调用失败：把错误放入工具结果，让模型可据此调整。
-                        // 参数类失败（JSON 解析失败 / 参数类型不匹配）换成可执行的中文指引（与主 Agent 同一口径）。
-                        resultText = InvalidToolArgs.BuildFailureText(call.FunctionName, ex)
+                        // 参数类失败（JSON 解析失败 / 参数类型不匹配 / arguments 为空）换成可执行的中文
+                        // 指引（与主 Agent 同一口径；传 ToolRegistry 与 call 才能分辨后两种）。
+                        resultText = InvalidToolArgs.BuildFailureText(_tools, call)
                             ?? $"调用失败: {ex.Message}";
                         dwell.Stop();
                         if (_failureGuard.Record(call, failed: true) is { } guardHint)
@@ -423,8 +480,8 @@ public sealed class SubagentService
                         if (FailureHint.Suffix(resultText) is { } advice)
                             resultText += advice;
                         DebugLog.Write(DebugLog.Category.Tool,
-                            $"← subagent {callLabel} 失败 {dwell.ElapsedMilliseconds}ms: {ex.Message}");
-                        Console.Error.WriteLine($"[Subagent] 调用 → {callLabel} | 用时 {FormatElapsedForSub(dwell.Elapsed)} | 失败: {ex.Message}");
+                            $"← 子代理 {callLabel} 失败 {dwell.ElapsedMilliseconds}ms: {ex.Message}");
+                        Console.Error.WriteLine($"[子代理] 调用 → {callLabel} | 用时 {FormatElapsedForSub(dwell.Elapsed)} | 失败: {ex.Message}");
                         history.Add(new FunctionResultContent(call, resultText).ToChatMessage());
                     }
                 }
@@ -434,7 +491,7 @@ public sealed class SubagentService
                 if (StepBudget.WarningFor(maxSteps, stepsBefore, steps) is { } budgetHint)
                 {
                     history.Add(new ChatMessageContent(AuthorRole.User, budgetHint));
-                    Console.Error.WriteLine($"[Subagent] {StepBudget.ConsoleLine(maxSteps, steps).TrimStart()}");
+                    Console.Error.WriteLine($"[子代理] {StepBudget.ConsoleLine(maxSteps, steps).TrimStart()}");
                 }
             }
         }
@@ -497,22 +554,19 @@ public sealed class SubagentService
                 PruneOldToolResults(history, _maxContextTokens);
 
             history.Add(new ChatMessageContent(AuthorRole.User, BuildSalvagePrompt()));
-            var settings = new OpenAIPromptExecutionSettings
-            {
-                FunctionChoiceBehavior = FunctionChoiceBehavior.None(),
-                Temperature = 0.2f,
-            };
+            // 收尾只回文本：不带工具表（见 ChatRequestOptions.TextOnly）。
+            var settings = ChatRequestOptions.TextOnly(temperature: 0.2);
             var response = await CompleteAsync(model, history, settings, cts.Token);
             var text = response.Content?.Trim();
             if (string.IsNullOrWhiteSpace(text)) return null;
 
-            Console.Error.WriteLine("[Subagent] 超时，已用已有信息生成阶段性结论");
+            Console.Error.WriteLine("[子代理] 超时，已用已有信息生成阶段性结论");
             return FormatSalvagedText(text);
         }
         catch (Exception ex)
         {
             // 抢救本身就是尽力而为：网关又超时/不可用都只记一行，不影响「已超时」的结论。
-            Console.Error.WriteLine($"[Subagent] 超时收尾失败（保留原结论）: {ex.Message}");
+            Console.Error.WriteLine($"[子代理] 超时收尾失败（保留原结论）: {ex.Message}");
             return null;
         }
     }
@@ -589,57 +643,59 @@ public sealed class SubagentService
     }
 
     /// <summary>
-    /// 发一次补全请求。指定 model 时走「绑定模型」的通道（命名子代理的 model 字段），
+    /// 发一次补全请求。指定 model 时按该模型请求（命名子代理的 model 字段），
     /// 否则沿用主会话当前模型（/model 切换后自动跟随）。
     /// </summary>
-    private async Task<ChatMessageContent> CompleteAsync(
+    private Task<ChatMessageContent> CompleteAsync(
         string? model,
         ChatHistory history,
-        OpenAIPromptExecutionSettings settings,
+        ChatRequestOptions settings,
         CancellationToken ct)
     {
-        if (!string.IsNullOrWhiteSpace(model) && _chat is ModelAwareChatCompletionService aware)
-        {
-            var contents = await aware.GetChatMessageContentsForModelAsync(model, history, settings, _kernel, ct);
-            return contents.Count > 0
-                ? contents[0]
-                : new ChatMessageContent(AuthorRole.Assistant, "");
-        }
-        return await _chat.GetChatMessageContentAsync(
-            history, executionSettings: settings, kernel: _kernel, cancellationToken: ct);
+        settings.Model = string.IsNullOrWhiteSpace(model) ? null : model;
+        return _chat.CompleteAsync(history, settings, ct);
     }
 
     /// <summary>
     /// 构建子代理专用系统提示（默认附上技能清单与外部工具清单，便于其复用）。
     /// </summary>
-    private static ChatMessageContent BuildSystemMessage(
+    internal static ChatMessageContent BuildSystemMessage(
         string? prompt,
         string skillsDescription,
         string? toolsDescription,
-        IReadOnlyCollection<string>? toolFilter = null)
+        IReadOnlyCollection<string>? toolFilter = null,
+        string? workingRoot = null,
+        DateTimeOffset? now = null)
     {
         var body =
             prompt ?? "你是一个专注的子代理（subagent）。你被主代理委派完成一个独立子任务。" +
             "请使用可用的内置工具完成任务；完成后用简洁中文给出最终结论。" +
             "不要与用户直接对话，你的所有回复都会作为结果交给主代理。";
-        var text = body;
+        var sb = new StringBuilder(body);
+        // 工作目录：子代理看不到主对话的系统提示，主提示里的那节【工作目录】传不过来。
+        // 不给它就得靠 get_base_path 探路（子代理同样会白烧一步）。
+        if (!string.IsNullOrWhiteSpace(workingRoot))
+            sb.Append($"\n\n【工作目录】项目根目录: {workingRoot}；相对路径以它为基准，run_command / run_build / run_tests / git 系列命令的工作目录也是它。需要时直接用，不要为确认工作目录去调用 get_base_path 或 pwd。");
+        // 当前时间：子代理同样看不到主提示，而它的任务描述常在别的会话里产出、时间早于现在
+        // （会话 20261128-091837 的交付日期就抄了知识条目的 2026-11-27）。这里给程序时间。
+        sb.Append($"\n\n【当前时间】{AgentService.BuildCurrentTimeSection(now ?? DateTimeOffset.Now)}");
         if (toolFilter is { Count: > 0 })
-            text += $"\n\n【工具白名单】本次只允许使用以下工具，其它调用会被拒绝: {string.Join("、", toolFilter)}。";
+            sb.Append($"\n\n【工具白名单】本次只允许使用以下工具，其它调用会被拒绝: {string.Join("、", toolFilter)}。");
         if (!string.IsNullOrWhiteSpace(skillsDescription))
-            text += $"\n\n【可用技能清单】\n{skillsDescription}";
+            sb.Append($"\n\n【可用技能清单】\n{skillsDescription}");
         if (!string.IsNullOrWhiteSpace(toolsDescription))
-            text += $"\n\n【可用外部工具】\n{toolsDescription}（使用中新用法/踩坑可用 note_tool_usage 记录到工具 NOTES.md）";
-        text += "\n\n【知识库】任务相关时先 list_knowledge + read_knowledge 检索知识库获取已有方法；学到的新经验可用 note_knowledge 记录到合适分类。";
-        text += "\n\n【自包含约束】你看不到主代理与用户的对话，只能看到本条任务描述。若任务描述里缺少输入文件路径、范围、输出格式或验收标准，不要猜测——在最终结论里明确指出缺什么，让主代理补充后再委派。";
-        text += "\n\n【工程方法论】先侦察可读取/可调用的现成资源（源文件已有模板/结构/接口返回值、工具、技能、知识库方法）优先复用，不重造轮子；任务拆成可独立验证的小步逐步推进，做完一步验证一步；得出任何结论前先做客观验证（可用 read_file / run_command / check_placeholder_diff / read_json_path）；修改已有文件优先 edit_file 局部替换而不是整篇重写；多行或含引号的命令先用 write_file 写成脚本文件再执行，不要用 -c 内联传代码（引号会被吃掉）；若发现自己理解有偏差，立即停下调整计划，不要硬按错的方向做到底。";
-        return new ChatMessageContent(AuthorRole.System, text);
+            sb.Append($"\n\n【可用外部工具】\n{toolsDescription}（使用中新用法/踩坑可用 note_tool_usage 记录到工具 NOTES.md）");
+        sb.Append("\n\n【知识库】任务相关时先 list_knowledge + read_knowledge 检索知识库获取已有方法；学到的新经验可用 note_knowledge 记录到合适分类。");
+        sb.Append("\n\n【自包含约束】你看不到主代理与用户的对话，只能看到本条任务描述。若任务描述里缺少输入文件路径、范围、输出格式或验收标准，不要猜测——在最终结论里明确指出缺什么，让主代理补充后再委派。");
+        sb.Append("\n\n【工程方法论】先侦察可读取/可调用的现成资源（源文件已有模板/结构/接口返回值、工具、技能、知识库方法）优先复用，不重造轮子；任务拆成可独立验证的小步逐步推进，做完一步验证一步；得出任何结论前先做客观验证（可用 read_file / run_command / check_placeholder_diff / read_json_path）；修改已有文件优先 edit_file 局部替换而不是整篇重写；多行或含引号的命令先用 write_file 写成脚本文件再执行，不要用 -c 内联传代码（引号会被吃掉）；若发现自己理解有偏差，立即停下调整计划，不要硬按错的方向做到底。");
+        return new ChatMessageContent(AuthorRole.System, sb.ToString());
     }
 
-    /// <summary>子代理可用工具：复用主 Kernel 全部函数，排除 SubagentPlugin 的递归入口。</summary>
-    private List<KernelFunction> GetSubagentTools(IReadOnlySet<string>? toolFilter = null)
+    /// <summary>子代理可用工具：复用主 ToolRegistry 全部函数，排除 SubagentPlugin 的递归入口。</summary>
+    private List<ToolFunction> GetSubagentTools(IReadOnlySet<string>? toolFilter = null)
     {
-        var functions = new List<KernelFunction>();
-        foreach (var plugin in _kernel.Plugins)
+        var functions = new List<ToolFunction>();
+        foreach (var plugin in _tools.Plugins)
         {
             // 递归防护：子代理不能再派生子代理
             if (string.Equals(plugin.Name, "SubagentPlugin", StringComparison.OrdinalIgnoreCase))
@@ -667,15 +723,13 @@ public sealed class SubagentService
             if (string.Equals(plugin.Name, "WorkflowPlugin", StringComparison.OrdinalIgnoreCase))
                 continue;
 
-            // 通过 TryGetFunction 取回函数实例（KernelFunction 没有直接的集合 API）
-            foreach (var meta in plugin.GetFunctionsMetadata())
+            foreach (var fn in plugin)
             {
                 // 命名代理的工具白名单（执行层还会再拦一次）
-                if (toolFilter is not null && !toolFilter.Contains(meta.Name)) continue;
+                if (toolFilter is not null && !toolFilter.Contains(fn.Name)) continue;
                 // 权限策略：被禁用的工具不交给子代理（执行层还会再拦一次）
-                if (!_policy.IsAllowed(meta.Name, out _)) continue;
-                if (plugin.TryGetFunction(meta.Name, out var fn))
-                    functions.Add(fn);
+                if (!_policy.IsAllowed(fn.Name, out _)) continue;
+                functions.Add(fn);
             }
         }
         return functions;

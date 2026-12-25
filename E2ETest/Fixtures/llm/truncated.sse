@@ -1,0 +1,4 @@
+data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"syn-model","choices":[{"index":0,"delta":{"role":"assistant","content":"半截"},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"syn-model","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_t","type":"function","function":{"name":"FileSystemPlugin-write_file","arguments":"{\"path\":\"a.txt\",\"content\":\"未完"}}]},"finish_reason":null}]}
+

@@ -21,7 +21,7 @@ namespace SKAgent.Core;
 ///
 /// 纯逻辑 + 文件读取；切换与系统提示重建在 <see cref="AgentService"/>，E2ETest 直接验证本类。
 /// </summary>
-public static class OutputStyleStore
+public static partial class OutputStyleStore
 {
     /// <summary>默认风格名（无【输出风格】节，保持原有行为）。</summary>
     public const string DefaultName = "default";
@@ -30,7 +30,8 @@ public static class OutputStyleStore
     public const int MaxBodyChars = 8_000;
 
     /// <summary>风格名允许的字符（字母/数字/下划线/连字符/中文），与命令/代理名规则一致。</summary>
-    private static readonly Regex NamePattern = new(@"^[\p{L}\p{N}_\-]{1,40}$", RegexOptions.Compiled);
+    [GeneratedRegex(@"^[\p{L}\p{N}_\-]{1,40}$")]
+    private static partial Regex NamePattern { get; }
 
     /// <summary>一种输出风格；<see cref="SourcePath"/> 为空表示内置。</summary>
     public sealed record OutputStyle(string Name, string Description, string Body, string SourcePath)
@@ -115,7 +116,7 @@ public static class OutputStyleStore
         if (body.Length > MaxBodyChars)
             body = body[..MaxBodyChars] + "\n[... 风格正文已截断]";
 
-        return new OutputStyle(name, GetField(front, "description")?.Trim() ?? "", body, path);
+        return new OutputStyle(name, CustomCommandStore.ReadTextField(front, "description")?.Trim() ?? "", body, path);
     }
 
     /// <summary>
@@ -144,10 +145,13 @@ public static class OutputStyleStore
         var sb = new StringBuilder();
         foreach (var style in styles)
         {
-            var mark = string.Equals(style.Name, currentName, StringComparison.OrdinalIgnoreCase) ? "*" : " ";
+            var isCurrent = string.Equals(style.Name, currentName, StringComparison.OrdinalIgnoreCase);
             var kind = style.IsBuiltIn ? "内置" : "自定义";
             var desc = style.Description.Length > 0 ? $" — {style.Description}" : "";
-            sb.Append($"  {mark} {style.Name}（{kind}）{desc}\n");
+            // 当前风格占 `* ` 槽、其余落 `  - ` 条目——与任务清单/交付物清单同一套缩进树
+            sb.Append(isCurrent
+                ? CommandOutput.Head($"{style.Name}（{kind}）{desc}")
+                : CommandOutput.Detail($"- {style.Name}（{kind}）{desc}")).Append('\n');
         }
         return sb.ToString().TrimEnd('\n');
     }

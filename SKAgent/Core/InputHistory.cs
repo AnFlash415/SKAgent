@@ -100,7 +100,7 @@ internal sealed class InputHistory
             var dir = Path.GetDirectoryName(path);
             if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
             var lines = new List<string>(_entries.Count);
-            foreach (var e in _entries) lines.Add(JsonSerializer.Serialize(e));
+            foreach (var e in _entries) lines.Add(JsonSerializer.Serialize(e, AppJsonContext.Default.String));
             File.WriteAllLines(path, lines, new System.Text.UTF8Encoding(false));
         }
         catch
@@ -120,7 +120,7 @@ internal sealed class InputHistory
             {
                 if (string.IsNullOrWhiteSpace(line)) continue;
                 string? text;
-                try { text = JsonSerializer.Deserialize<string>(line); }
+                try { text = JsonSerializer.Deserialize(line, AppJsonContext.Default.String); }
                 catch { continue; } // 损坏行跳过
                 if (string.IsNullOrWhiteSpace(text)) continue;
                 history._entries.Add(text);

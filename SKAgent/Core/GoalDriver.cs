@@ -157,17 +157,18 @@ public static class GoalPrompt
     private static readonly JsonSerializerOptions JsonOpts = new()
     {
         Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
+        TypeInfoResolver = AppJsonContext.Default,
     };
 
     public static string Format(GoalSnapshot goal)
     {
-        var objective = JsonSerializer.Serialize(goal.Objective, JsonOpts);
+        var objective = JsonSerializer.Serialize(goal.Objective, JsonOpts.TypeInfo<string>());
         return $"""
             <goal_round>
-            Objective: {objective}
-            Round: {goal.RoundsStarted}/{goal.MaxGoalRounds}
+            目标: {objective}
+            轮次: {goal.RoundsStarted}/{goal.MaxGoalRounds}
 
-            Continue working toward the objective in this same session. Treat the current workspace, tool results, and durable session state as authoritative; inspect them instead of assuming earlier narration is still current. Make concrete progress and verify the result. Before claiming completion, gather evidence that the whole objective is achieved, read the current goal, and mark it complete. If work remains, leave the goal active for the next round. Follow the configured goal-tool policy before reporting a blocker.
+            在本会话里继续推进这个目标。以当前工作区、工具结果和已落盘的会话状态为准；要去核实，不要假定之前的叙述仍然成立。做出实际进展并验证结果。声称完成之前先收集证据证明整个目标都已达成（目标内容就在上面，update_goal 省略 goalId/revision 即按当前目标与版本执行，不必先 get_goal）。若还有剩余工作，就把目标保持为活动状态留给下一轮。报告受阻之前，先遵守已配置的目标工具策略。
             </goal_round>
             """;
     }

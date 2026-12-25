@@ -11,12 +11,11 @@ namespace SKAgent.Core;
 /// 真实事故：一次 <c>rm -rf bin</c> 直接抹掉了整份会话记录与代码检查点。
 /// Claude Code 把会话放在 <c>~/.claude/projects/&lt;项目&gt;/</c> 也是同一个道理：二进制可以重装，数据不能丢。
 ///
-/// 默认位置（按平台，可用配置 <see cref="AgentSettings.StateDir"/> 覆盖）：
-/// <code>
-///   Windows : %LOCALAPPDATA%\SKAgent\state\&lt;项目名&gt;-&lt;8位哈希&gt;\
-///   macOS   : ~/Library/Application Support/SKAgent/state/&lt;项目名&gt;-&lt;8位哈希&gt;\
-///   Linux   : $XDG_STATE_HOME/skagent/state/&lt;项目名&gt;-&lt;8位哈希&gt;\（默认 ~/.local/state）
-/// </code>
+/// 默认位置（可用配置 <see cref="AgentSettings.StateDir"/> 覆盖）：
+/// <c>~/.skagent/&lt;项目名&gt;-&lt;8位哈希&gt;/</c>（三个平台统一，与 Claude Code 的 <c>~/.claude/</c> 同理：
+/// 一个用户级点目录，一眼能找到、方便整体备份）。
+/// 旧版本放在各平台的系统数据目录（Windows <c>%LOCALAPPDATA%\SKAgent\state</c>），
+/// 首次启动由 <see cref="MigrateLegacyStateRoot"/> 复制到新位置（只复制、不删旧文件）。
 /// 项目键带工作目录的路径哈希，不同项目各自独立；同一项目换 Debug/Release 构建共用一份状态。
 ///
 /// 目录布局：
@@ -28,6 +27,7 @@ namespace SKAgent.Core;
 ///   &lt;StateRoot&gt;/hooks.json                    /hooks 持久化增量
 ///   &lt;StateRoot&gt;/knowledge/*.md                知识库（note_knowledge 沉淀，旧位置 &lt;运行目录&gt;/Knowledge）
 ///   &lt;StateRoot&gt;/tools/                        工具登记清单 tools.json、.pids.json、&lt;name&gt;/NOTES.md
+///   ~/.skagent/_index/&lt;项目键&gt;.json            跨项目索引（坐标卡，见 <see cref="ProjectIndex"/>）
 /// </code>
 ///
 /// 纯逻辑（只做路径计算与文件复制，无 Console 依赖），E2E 直接验证。
@@ -39,6 +39,9 @@ public static class StateRoot
 
     /// <summary>迁移完成标记（放在 Sessions 下，避免每次启动都重扫旧目录）。</summary>
     public const string MigrationMarkerName = ".migrated-from-bin";
+
+    /// <summary>旧默认状态目录的迁移完成标记（放在状态根下）。</summary>
+    public const string LegacyStateMarkerName = ".migrated-from-legacy-state";
 
     /// <summary>
     /// 解析状态根目录。
@@ -59,7 +62,77 @@ public static class StateRoot
                 : Path.Combine(workingRoot, expanded));
         }
 
-        return Path.Combine(DefaultBaseDir(userHome), "SKAgent", "state", ProjectKey(workingRoot));
+        return Path.Combine(DefaultBaseDir(userHome), ProjectKey(workingRoot));
+    }
+
+    /// <summary>
+    /// 跨项目索引目录（<see cref="ProjectIndex"/> 的坐标卡存放处）。
+    ///
+    /// 默认布局下各项目目录与索引目录**平级**：<c>~/.skagent/_index/&lt;项目键&gt;.json</c>。
+    /// 之所以不放在某个项目的状态根里：索引的全部意义就是「别的项目也看得见」，
+    /// 放进项目目录等于又回到物理隔离。
+    ///
+    /// 配置了 <see cref="AgentSettings.StateDir"/> 时没有「键的同级」这个概念（那是单个项目自己的目录），
+    /// 索引就放在它里面（<c>&lt;StateDir&gt;/_index</c>）——跨项目能力随之退化，
+    /// 但不会往用户的工作目录里塞文件。
+    /// </summary>
+    public static string IndexDir(string workingRoot, string? configured = null, string? userHome = null)
+        => string.IsNullOrWhiteSpace(configured)
+            ? Path.Combine(DefaultBaseDir(userHome), ProjectIndex.DirName)
+            : Path.Combine(Resolve(workingRoot, configured, userHome), ProjectIndex.DirName);
+
+    /// <summary>
+    /// 旧版默认状态根（升级到 <c>~/.skagent</c> 之前的位置）：按当前工作目录算出项目键，
+    /// 逐个平台旧基目录探测，存在即返回（否则 null）。供一次性迁移使用。
+    /// </summary>
+    public static string? LegacyDefaultStateRoot(string workingRoot, string? userHome = null)
+    {
+        var key = ProjectKey(workingRoot);
+        foreach (var baseDir in LegacyBaseDirs(userHome))
+        {
+            try
+            {
+                if (string.IsNullOrWhiteSpace(baseDir)) continue;
+                var dir = Path.Combine(baseDir, "SKAgent", "state", key);
+                if (Directory.Exists(dir)) return dir;
+            }
+            catch
+            {
+                // 路径非法/无权限：换下一个候选
+            }
+        }
+        return null;
+    }
+
+    /// <summary>
+    /// 把旧默认状态目录整体**复制**到新状态根（只复制、绝不删除旧文件）。
+    /// 覆盖 Sessions/、checkpoints/、knowledge/、tools/、mcp/ 与 permissions.json / hooks.json / plugins.json。
+    /// 幂等：目标已存在同名文件时以新位置为准；完成后落标记，之后不再重扫。
+    /// </summary>
+    /// <returns>实际复制的文件数（已迁移过 / 无旧目录时为 0）。</returns>
+    public static int MigrateLegacyStateRoot(string? legacyRoot, string stateRoot, Action<string>? log = null)
+    {
+        if (string.IsNullOrWhiteSpace(legacyRoot) || string.IsNullOrWhiteSpace(stateRoot))
+            return 0;
+        if (SamePath(legacyRoot, stateRoot)) return 0;
+        if (!Directory.Exists(legacyRoot)) return 0;
+
+        var marker = Path.Combine(stateRoot, LegacyStateMarkerName);
+        if (File.Exists(marker)) return 0;
+
+        var copied = MigrateLegacyDirectory(legacyRoot, stateRoot, "*", log);
+        try
+        {
+            Directory.CreateDirectory(stateRoot);
+            File.WriteAllText(marker,
+                $"{DateTime.Now:yyyy-MM-dd HH:mm:ss}{Environment.NewLine}",
+                new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+        }
+        catch
+        {
+            // 标记写不了只意味着下次多扫一遍，不影响数据
+        }
+        return copied;
     }
 
     /// <summary>
@@ -282,28 +355,35 @@ public static class StateRoot
     // 内部
     // ------------------------------------------------------------------
 
+    /// <summary>
+    /// 默认状态基目录：<c>~/.skagent</c>（三个平台统一）。
+    /// 不再用 <c>%LOCALAPPDATA%</c>——那层路径既深又在“AppData\Local”下，用户很难找到、
+    /// 也不便整体备份；点目录与 Claude Code 的 <c>~/.claude</c> 习惯一致。
+    /// </summary>
     private static string DefaultBaseDir(string? userHome)
+        => Path.Combine(userHome ?? UserHomeDir(), ".skagent");
+
+    /// <summary>旧版默认状态基目录（按平台），仅用于升级时的一次性迁移探测。</summary>
+    private static IEnumerable<string?> LegacyBaseDirs(string? userHome)
     {
         if (OperatingSystem.IsWindows())
         {
             var local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-            if (!string.IsNullOrWhiteSpace(local)) return local;
+            if (!string.IsNullOrWhiteSpace(local)) yield return local;
             var env = Environment.GetEnvironmentVariable("LOCALAPPDATA");
-            if (!string.IsNullOrWhiteSpace(env)) return env;
+            if (!string.IsNullOrWhiteSpace(env)) yield return env;
         }
         else if (OperatingSystem.IsMacOS())
         {
-            return Path.Combine(userHome ?? UserHomeDir(), "Library", "Application Support");
+            yield return Path.Combine(userHome ?? UserHomeDir(), "Library", "Application Support");
         }
         else
         {
             var xdg = Environment.GetEnvironmentVariable("XDG_STATE_HOME");
-            if (string.IsNullOrWhiteSpace(xdg))
-                return Path.Combine(userHome ?? UserHomeDir(), ".local", "state");
-            return xdg;
+            yield return string.IsNullOrWhiteSpace(xdg)
+                ? Path.Combine(userHome ?? UserHomeDir(), ".local", "state")
+                : xdg;
         }
-
-        return Path.Combine(userHome ?? UserHomeDir(), ".skagent");
     }
 
     private static string UserHomeDir()

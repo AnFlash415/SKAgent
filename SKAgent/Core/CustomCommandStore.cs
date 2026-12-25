@@ -19,10 +19,11 @@ namespace SKAgent.Core;
 ///
 /// 纯逻辑 + 文件读取，组装与展示在 <see cref="AgentService"/>；E2ETest 直接验证本类。
 /// </summary>
-public static class CustomCommandStore
+public static partial class CustomCommandStore
 {
     /// <summary>命令名允许的字符（字母/数字/下划线/连字符/中文），防止奇怪的路径与输入歧义。</summary>
-    private static readonly Regex NamePattern = new(@"^[\p{L}\p{N}_\-]{1,40}$", RegexOptions.Compiled);
+    [GeneratedRegex(@"^[\p{L}\p{N}_\-]{1,40}$")]
+    private static partial Regex NamePattern { get; }
 
     /// <summary>单个模板正文的长度上限（防止一个 md 把上下文撑爆）。</summary>
     public const int MaxBodyChars = 20_000;
@@ -85,7 +86,7 @@ public static class CustomCommandStore
         if (body.Length > MaxBodyChars)
             body = body[..MaxBodyChars] + "\n[... 命令模板已截断]";
 
-        return new CustomCommand(name, GetField(front, "description") ?? "", body, path);
+        return new CustomCommand(name, ReadTextField(front, "description") ?? "", body, path);
     }
 
     /// <summary>
@@ -199,5 +200,121 @@ public static class CustomCommandStore
             RegexOptions.Multiline | RegexOptions.IgnoreCase);
         if (!m.Success) return null;
         return m.Groups[1].Value.Trim().Trim('"', '\'');
+    }
+
+    /// <summary>
+    /// 取 frontmatter 的文本字段，按 YAML 规则解析多行写法（Claude Code 的技能/命令/子代理常用
+    /// <c>&gt;-</c> 写长描述，只认单行会把值读成字面量 <c>&gt;-</c>）：
+    /// <list type="bullet">
+    ///   <item><c>description: 一行</c>：同行值；后面紧跟的缩进续行按折叠规则用空格拼起来；</item>
+    ///   <item><c>description: &gt;</c> / <c>&gt;-</c> / <c>&gt;+</c>：折叠块（连续行用空格拼，空行变换行）；</item>
+    ///   <item><c>description: |</c> / <c>|-</c> / <c>|+</c>：字面块（保留换行）。</item>
+    /// </list>
+    /// 键必须顶格（行首无缩进）；空值的 <c>key:</c> 返回 null（<c>tools:</c> 后跟块列表由调用方另行解析）。
+    /// </summary>
+    public static string? ReadTextField(string front, string key)
+    {
+        if (string.IsNullOrWhiteSpace(front) || string.IsNullOrWhiteSpace(key)) return null;
+        var lines = front.ReplaceLineEndings("\n").Split('\n');
+        var pattern = new Regex($@"^{Regex.Escape(key)}[ \t]*:[ \t]*(.*)$", RegexOptions.IgnoreCase);
+        for (var i = 0; i < lines.Length; i++)
+        {
+            var m = pattern.Match(lines[i]);
+            if (!m.Success) continue;
+
+            var rest = m.Groups[1].Value.Trim();
+            var isBlock = rest.Length > 0 && (rest[0] == '>' || rest[0] == '|')
+                          && Regex.IsMatch(rest[1..], @"^[+-]?\d*$|^\d*[+-]?$");
+            if (rest.Length == 0)
+                return null; // 空值：块列表等结构由调用方按行解析
+
+            // 收集缩进续行（块写法把空行也算进块；单行写法遇空行即止）
+            var block = new List<string>();
+            for (var j = i + 1; j < lines.Length; j++)
+            {
+                var line = lines[j];
+                if (IsBlankLine(line))
+                {
+                    if (!isBlock) break;
+                    block.Add("");
+                    continue;
+                }
+                if (line[0] != ' ' && line[0] != '\t') break;
+                block.Add(line);
+            }
+
+            if (isBlock)
+            {
+                // 块缩进取首个非空行的前导空白数；每行剥掉这么多再按 > / | 拼接
+                var indent = 0;
+                foreach (var l in block)
+                {
+                    if (IsBlankLine(l)) continue;
+                    var k = 0;
+                    while (k < l.Length && (l[k] == ' ' || l[k] == '\t')) k++;
+                    indent = k;
+                    break;
+                }
+                var content = new List<string>(block.Count);
+                foreach (var l in block)
+                    content.Add(IsBlankLine(l) ? "" : l.Length > indent ? l[indent..] : l.TrimStart());
+                while (content.Count > 0 && content[^1].Length == 0)
+                    content.RemoveAt(content.Count - 1);
+
+                string value;
+                if (rest[0] == '|')
+                {
+                    value = string.Join("\n", content);
+                }
+                else
+                {
+                    var sbFold = new StringBuilder();
+                    var prevBlank = true;
+                    foreach (var l in content)
+                    {
+                        if (l.Length == 0)
+                        {
+                            sbFold.Append('\n');
+                            prevBlank = true;
+                            continue;
+                        }
+                        if (!prevBlank) sbFold.Append(' ');
+                        sbFold.Append(l.Trim());
+                        prevBlank = false;
+                    }
+                    value = sbFold.ToString();
+                }
+                return value.Trim();
+            }
+
+            if (block.Count == 0)
+                return rest.Trim('"', '\'');
+
+            // 同行值 + 缩进续行：按折叠规则拼成一行
+            var sb = new StringBuilder(rest);
+            foreach (var l in block)
+            {
+                var t = l.Trim();
+                if (t.Length == 0) continue;
+                sb.Append(' ').Append(t);
+            }
+            return sb.ToString().Trim().Trim('"', '\'');
+        }
+        return null;
+    }
+
+    /// <summary>从整篇 Markdown 的 frontmatter 里取字段（无 frontmatter / 字段不存在返回 null）。</summary>
+    public static string? ReadFrontmatterField(string text, string key)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return null;
+        var (front, _) = SplitFrontmatter(text);
+        return ReadTextField(front, key);
+    }
+
+    private static bool IsBlankLine(string s)
+    {
+        foreach (var c in s)
+            if (c != ' ' && c != '\t' && c != '\r') return false;
+        return true;
     }
 }

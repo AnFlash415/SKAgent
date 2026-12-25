@@ -88,12 +88,13 @@ public static class TerminalSetup
         var works = ShiftEnterWorksOutOfBox(kind);
 
         var sb = new System.Text.StringBuilder();
-        sb.AppendLine("  ── 终端键位配置（/terminal-setup）──");
-        sb.AppendLine($"  当前终端 : {name}");
-        sb.AppendLine("  发送     : Enter（vim 普通模式同样是 Enter 发送）");
-        sb.AppendLine(works
-            ? "  多行输入 : 可直接使用（Shift+Enter / Alt+Enter，或直接粘贴多行）"
-            : "  多行输入 : 需在终端里把 Shift+Enter 映射成换行；或改用 Alt+Enter / 直接粘贴多行");
+        sb.AppendLine(CommandOutput.Section("终端键位配置（/terminal-setup）"));
+        // 键值行统一 `  - 标签：值`，冒号用全角——旧写法靠空格对齐，中文标签一变就整列错开。
+        sb.AppendLine(CommandOutput.Detail($"- 当前终端：{name}"));
+        sb.AppendLine(CommandOutput.Detail("- 发送：Enter（vim 普通模式同样是 Enter 发送）"));
+        sb.AppendLine(CommandOutput.Detail(works
+            ? "- 多行输入：可直接使用（Shift+Enter / Alt+Enter，或直接粘贴多行）"
+            : "- 多行输入：需在终端里把 Shift+Enter 映射成换行；或改用 Alt+Enter / 直接粘贴多行"));
         sb.AppendLine();
 
         switch (kind)
@@ -156,8 +157,8 @@ public static class TerminalSetup
         }
 
         sb.AppendLine();
-        sb.AppendLine("  本输入栏已支持：Enter 发送；Shift/Alt+Enter 或粘贴多行换行；↑/↓ 输入历史；首字符 / 弹出命令候选。");
-        sb.Append("  （本命令只生成指引，不会修改你的终端配置。）");
+        sb.AppendLine(CommandOutput.Detail("- 本输入栏已支持：Enter 发送；Shift/Alt+Enter 或粘贴多行换行；↑/↓ 输入历史；首字符 / 弹出命令候选。"));
+        sb.Append(CommandOutput.Hint("（本命令只生成指引，不会修改你的终端配置。）"));
         return sb.ToString();
     }
 }

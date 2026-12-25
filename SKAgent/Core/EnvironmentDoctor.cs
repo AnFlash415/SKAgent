@@ -34,7 +34,7 @@ public sealed record DoctorContext(
     int MaxContextTokens);
 
 /// <summary>
-/// 环境自检（`/doctor`）：把「能不能正常干活」拆成可判定的检查项，逐项给出 OK / WARN / FAIL。
+/// 环境自检（`/doctor`）：把「能不能正常干活」拆成可判定的检查项，逐项给出 正常 / 警告 / 失败。
 ///
 /// 分两类：
 ///   - <see cref="RunLocal"/>：目录可写性、配置完整性、项目约定，纯本地、确定性强（E2E 直接验证）；
@@ -45,22 +45,24 @@ public static class EnvironmentDoctor
 {
     public static string Label(DoctorStatus status) => status switch
     {
-        DoctorStatus.Ok => "OK",
-        DoctorStatus.Warn => "WARN",
-        DoctorStatus.Fail => "FAIL",
-        _ => "SKIP",
+        DoctorStatus.Ok => "正常",
+        DoctorStatus.Warn => "警告",
+        DoctorStatus.Fail => "失败",
+        _ => "跳过",
     };
 
     public static bool HasFailure(IEnumerable<DoctorCheck> checks)
         => checks.Any(c => c.Status == DoctorStatus.Fail);
 
-    /// <summary>汇总一行：项数与各级别计数；有 FAIL 时追加提示。</summary>
+    /// <summary>汇总一行：项数与各级别计数；有失败项时追加提示。</summary>
     public static string Summarize(IEnumerable<DoctorCheck> checks)
     {
         var list = checks as IReadOnlyCollection<DoctorCheck> ?? checks.ToList();
         int Count(DoctorStatus s) => list.Count(c => c.Status == s);
-        var summary = $"共 {list.Count} 项：OK {Count(DoctorStatus.Ok)} / WARN {Count(DoctorStatus.Warn)}"
-            + $" / FAIL {Count(DoctorStatus.Fail)} / SKIP {Count(DoctorStatus.Skip)}";
+        var summary = $"共 {list.Count} 项：{Label(DoctorStatus.Ok)} {Count(DoctorStatus.Ok)} / "
+            + $"{Label(DoctorStatus.Warn)} {Count(DoctorStatus.Warn)} / "
+            + $"{Label(DoctorStatus.Fail)} {Count(DoctorStatus.Fail)} / "
+            + $"{Label(DoctorStatus.Skip)} {Count(DoctorStatus.Skip)}";
         return HasFailure(list) ? summary + " — 有失败项，请先修复" : summary;
     }
 
@@ -179,10 +181,13 @@ public static class EnvironmentDoctor
                 UseShellExecute = false,
                 CreateNoWindow = true,
             };
+            // 自检不该被交互提问卡住（例如某些包管理器首次运行会问是否继续）。
+            ProcessRunner.UseNonInteractiveInput(psi);
             psi.ArgumentList.Add(versionArgument);
             using var process = Process.Start(psi);
             if (process is null)
                 return new($"依赖 {fileName}", DoctorStatus.Warn, "进程启动失败");
+            ProcessRunner.CloseInput(process);
 
             var output = process.StandardOutput.ReadLine();
             if (!process.WaitForExit(timeoutMs))
@@ -201,6 +206,22 @@ public static class EnvironmentDoctor
     }
 
     /// <summary>
+    /// 共享 HttpClient：自检是低频调用，但每次 new 一个都会各带一套连接池与后台清理定时器，
+    /// 反复 /doctor 会积累闲置连接。单次超时改由调用内的 linked CTS 控制。
+    /// </summary>
+    private static readonly HttpClient GatewayHttpClient = CreateGatewayHttpClient();
+
+    private static HttpClient CreateGatewayHttpClient()
+    {
+        var handler = new SocketsHttpHandler
+        {
+            // 与 ChatClient/RateLimitRetryHandler 同一口径：定期换连接，DNS 变化能跟上
+            PooledConnectionLifetime = TimeSpan.FromMinutes(5),
+        };
+        return new HttpClient(handler) { Timeout = Timeout.InfiniteTimeSpan };
+    }
+
+    /// <summary>
     /// 网关联通：GET <c>{BaseUrl}/models</c>。能连上但非 2xx 记 WARN（很多网关不实现 /models），
     /// 连接失败记 FAIL。取消由调用方 token 决定；其余异常一律转成 FAIL，不抛出。
     /// </summary>
@@ -212,17 +233,16 @@ public static class EnvironmentDoctor
             return new("网关联通", DoctorStatus.Fail, $"地址无效: {baseUrl}");
 
         var url = uri.ToString().TrimEnd('/') + "/models";
+        var effectiveTimeoutSeconds = Math.Clamp(timeoutSeconds, 1, 30);
         try
         {
-            using var http = new HttpClient
-            {
-                Timeout = TimeSpan.FromSeconds(Math.Clamp(timeoutSeconds, 1, 30)),
-            };
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeoutCts.CancelAfter(TimeSpan.FromSeconds(effectiveTimeoutSeconds));
             using var request = new HttpRequestMessage(HttpMethod.Get, url);
             if (!string.IsNullOrWhiteSpace(apiKey))
                 request.Headers.TryAddWithoutValidation("Authorization", "Bearer " + apiKey.Trim());
 
-            using var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct)
+            using var response = await GatewayHttpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeoutCts.Token)
                 .ConfigureAwait(false);
             var status = (int)response.StatusCode;
             return response.IsSuccessStatusCode
@@ -232,6 +252,10 @@ public static class EnvironmentDoctor
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
             throw;
+        }
+        catch (OperationCanceledException)
+        {
+            return new("网关联通", DoctorStatus.Fail, $"{url} 连接失败: 超时（>{effectiveTimeoutSeconds} 秒）");
         }
         catch (Exception ex)
         {

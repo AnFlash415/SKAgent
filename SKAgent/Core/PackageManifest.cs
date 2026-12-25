@@ -69,12 +69,13 @@ public sealed record PackageSource(string Name, string Url, string Description);
 /// 差别仅在 <c>allowSources</c>（远程索引不允许再嵌套 sources，否则会无限递归）。
 /// </para>
 /// </summary>
-public static class PackageManifest
+public static partial class PackageManifest
 {
     public const int CurrentVersion = 1;
 
     /// <summary>包名规则：与技能/工具/插件目录名保持同一套（小写字母/数字/连字符/下划线）。</summary>
-    private static readonly Regex NamePattern = new("^[a-z0-9][a-z0-9_\\-]{0,63}$", RegexOptions.Compiled);
+    [GeneratedRegex("^[a-z0-9][a-z0-9_\\-]{0,63}$")]
+    private static partial Regex NamePattern { get; }
 
     private static readonly JsonDocumentOptions DocOptions = new()
     {
@@ -530,7 +531,7 @@ public static class PackageManifest
         var srcArray = new JsonArray();
         foreach (var s in sources)
         {
-            srcArray.Add(new JsonObject
+            srcArray.Add((JsonNode)new JsonObject
             {
                 ["name"] = s.Name,
                 ["url"] = s.Url,
@@ -563,7 +564,7 @@ public static class PackageManifest
                 o["headers"] = h;
             }
             if (p.FileName is not null) o["file"] = p.FileName;
-            pkgArray.Add(o);
+            pkgArray.Add((JsonNode)o);
         }
         root["packages"] = pkgArray;
 
@@ -578,7 +579,7 @@ public static class PackageManifest
         {
             var dir = Path.GetDirectoryName(path);
             if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-            File.WriteAllText(path, SerializeLocal(sources, packages), new System.Text.UTF8Encoding(false));
+            AtomicFile.WriteAllText(path, SerializeLocal(sources, packages), new System.Text.UTF8Encoding(false));
             return true;
         }
         catch (Exception ex)
@@ -648,26 +649,8 @@ public static class PackageManifest
         return result;
     }
 
-    /// <summary>按**显示宽度**（CJK 记 2 列）右补空格，中英混排才不会错位。</summary>
-    private static string PadDisplay(string text, int width)
-    {
-        var w = DisplayWidth(text);
-        return w >= width ? text + " " : text + new string(' ', width - w);
-    }
-
-    private static int DisplayWidth(string text)
-    {
-        var width = 0;
-        foreach (var ch in text) width += IsWide(ch) ? 2 : 1;
-        return width;
-    }
-
-    private static bool IsWide(char ch) =>
-        ch is >= '\u1100' and <= '\u115F'
-            or >= '\u2E80' and <= '\uA4CF'
-            or >= '\uAC00' and <= '\uD7A3'
-            or >= '\uF900' and <= '\uFAFF'
-            or >= '\uFE30' and <= '\uFE6F'
-            or >= '\uFF00' and <= '\uFF60'
-            or >= '\uFFE0' and <= '\uFFE6';
+    /// <summary>按**显示宽度**（CJK 记 2 列）右补空格，中英混排才不会错位。
+    /// 与 <see cref="ContextReport.PadRightDisplay"/> 同一口径（转发 <see cref="TextWidth"/>）：
+    /// 已经够宽时原样返回，不再额外追加一个空格——多补的那一列会把后面的列整体右移。</summary>
+    private static string PadDisplay(string text, int width) => TextWidth.Pad(text, width);
 }

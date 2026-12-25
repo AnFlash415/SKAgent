@@ -19,10 +19,10 @@ namespace SKAgent.Core;
 /// 用 <c>hooks</c> 指向钩子文件，用 <c>mcpServers</c> 内联对象或指向 MCP 配置文件。
 /// 任一路径越出插件根目录都会被忽略并在加载消息里说明（防插件读取任意位置）。
 /// </summary>
-public sealed class PluginManifest
+public sealed partial class PluginManifest
 {
-    private static readonly Regex NamePattern =
-        new("^[a-z0-9][a-z0-9_\\-]{0,63}$", RegexOptions.Compiled);
+    [GeneratedRegex("^[a-z0-9][a-z0-9_\\-]{0,63}$")]
+    private static partial Regex NamePattern { get; }
 
     /// <summary>插件清单相对路径。</summary>
     public const string ManifestRelativePath = ".claude-plugin/plugin.json";

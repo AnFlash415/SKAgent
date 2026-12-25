@@ -5,17 +5,31 @@ obj/
 *.user
 *.suo
 
-# 运行时状态与临时产物（由程序自动创建/清空，不进版本库）
-.skagent/
+# 临时产物（由程序自动创建/清空，不进版本库）
 .agent-tmp/
 **/.agent-tmp/
 
-# 本机设置（分层设置里最低优先级的那层，因人而异）
+# 注意：.skagent/ 不能整目录忽略——SKAgent/.skagent/ 下是随程序分发的资产
+# （Skills/Tool/Commands/Agents/Knowledge，删了功能就缺一块），必须进版本库。
+# 项目根 .skagent/ 下的 settings.json / pm.json / components.lock 与 settings.local.json
+# 属于本机配置（MCP 清单、包记录、网关地址因人而异），不随源码分发；
+# 用户运行状态在 ~/.skagent/，不在仓库里。
+/.skagent/
+
+# 本机设置（分层设置里优先级最高/最低的那层，因人而异）
+SKAgent/.skagent/settings.local.json
 .claude/settings.local.json
 CLAUDE.local.md
+
+# 本机开发约定（属于个人开发环境，不随源码分发）
+.claude/
+CLAUDE.md
 
 # 发布归档：每次打包都是几 MB 的二进制快照，源码仓库不该背这个
 *.zip
 
 # 诊断日志
 *.log
+
+# 本地 CI 日志（scripts/ci.* 写的构建/E2E/发布输出）
+artifacts/

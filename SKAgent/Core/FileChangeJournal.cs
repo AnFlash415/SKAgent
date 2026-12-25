@@ -55,10 +55,13 @@ public sealed class FileChangeJournal
     public const long MaxTotalSnapshotBytes = 64L * 1024 * 1024;
 
     private readonly object _gate = new();
+    /// <summary>磁盘 IO 锁：串行化 Record 的哈希计算/落盘与 Undo 的校验/还原，不与纯内存读取互斥。</summary>
+    private readonly object _ioGate = new();
     private readonly List<FileChangeEntry> _entries = [];
     private int _nextId = 1;
     private CheckpointStore? _checkpoints;
     private int _turn;
+    private int _turnStartId;
 
     /// <summary>当前轮次（由 <see cref="StartTurn"/> 递增；未接入检查点时为 0）。</summary>
     public int CurrentTurn
@@ -85,17 +88,34 @@ public sealed class FileChangeJournal
         }
     }
 
+    /// <summary>
+    /// 本轮起点之前的最大改动编号（<see cref="StartTurn"/> 时记下）。配合
+    /// <see cref="ChangeSet.BuildSince"/> 取「本轮改动」，供 <c>present()</c> 自动生成交付清单。
+    /// </summary>
+    public int TurnStartId
+    {
+        get { lock (_gate) return _turnStartId; }
+    }
+
     /// <summary>开始新的一轮：通知检查点落一个轮次标记，后续改动都归到该轮。</summary>
     public int StartTurn()
     {
         CheckpointStore? store;
-        lock (_gate) store = _checkpoints;
+        lock (_gate)
+        {
+            // 先记轮首编号再落检查点：没有检查点存储时也要能区分本轮改动。
+            _turnStartId = _nextId - 1;
+            store = _checkpoints;
+        }
         if (store is null)
             return CurrentTurn;
 
-        var turn = store.StartTurn();
-        lock (_gate) _turn = turn;
-        return turn;
+        lock (_ioGate)
+        {
+            var turn = store.StartTurn();
+            lock (_gate) _turn = turn;
+            return turn;
+        }
     }
 
     /// <summary>记录条数（含不可撤销的）。</summary>
@@ -132,38 +152,42 @@ public sealed class FileChangeJournal
             }
         }
 
-        var afterHash = TryHashFile(fullPath);
-
-        FileChangeEntry entry;
-        CheckpointStore? checkpoints;
-        int turn;
-        lock (_gate)
+        // 磁盘 IO（改后哈希、检查点落盘）在 _ioGate 上串行，_gate 只保护内存列表
+        lock (_ioGate)
         {
-            entry = new FileChangeEntry
+            var afterHash = TryHashFile(fullPath);
+
+            FileChangeEntry entry;
+            CheckpointStore? checkpoints;
+            int turn;
+            lock (_gate)
             {
-                Id = _nextId++,
-                Action = action,
-                FullPath = fullPath,
-                RelPath = relPath,
-                At = DateTime.Now,
-                ExistedBefore = existedBefore,
-                BeforeBytes = undoable ? beforeBytes : null,
-                AfterHash = afterHash,
-                Undoable = undoable,
-                NotUndoableReason = reason,
-            };
-            _entries.Add(entry);
+                entry = new FileChangeEntry
+                {
+                    Id = _nextId++,
+                    Action = action,
+                    FullPath = fullPath,
+                    RelPath = relPath,
+                    At = DateTime.Now,
+                    ExistedBefore = existedBefore,
+                    BeforeBytes = undoable ? beforeBytes : null,
+                    AfterHash = afterHash,
+                    Undoable = undoable,
+                    NotUndoableReason = reason,
+                };
+                _entries.Add(entry);
 
-            while (_entries.Count > MaxEntries)
-                _entries.RemoveAt(0);
-            TrimSnapshots();
-            checkpoints = _checkpoints;
-            turn = _turn;
+                while (_entries.Count > MaxEntries)
+                    _entries.RemoveAt(0);
+                TrimSnapshots();
+                checkpoints = _checkpoints;
+                turn = _turn;
+            }
+
+            // 落盘检查点：尽力而为，失败不影响工具执行结果（原因见 CheckpointStore.LastError）
+            checkpoints?.Record(entry, turn);
+            return entry;
         }
-
-        // 落盘检查点：尽力而为，失败不影响工具执行结果（原因见 CheckpointStore.LastError）
-        checkpoints?.Record(entry, turn);
-        return entry;
     }
 
     /// <summary>最近的改动（默认 20 条，按时间正序，编号越大越新）。</summary>
@@ -209,16 +233,20 @@ public sealed class FileChangeJournal
         var details = new List<string>();
         var undone = 0;
 
-        lock (_gate)
+        // 校验与还原都是磁盘 IO：走 _ioGate，条目快照在 _gate 内拷贝，修改列表时再短暂加 _gate
+        lock (_ioGate)
         {
-            for (var i = _entries.Count - 1; i >= 0 && undone < target; i--)
+            List<FileChangeEntry> snapshot;
+            lock (_gate) snapshot = _entries.ToList();
+
+            for (var i = snapshot.Count - 1; i >= 0 && undone < target; i--)
             {
-                var entry = _entries[i];
+                var entry = snapshot[i];
 
                 if (!entry.Undoable)
                 {
                     details.Add($"跳过 #{entry.Id} {entry.Action} {entry.RelPath}：{entry.NotUndoableReason ?? "不可撤销"}");
-                    _entries.RemoveAt(i);
+                    RemoveEntry(entry.Id);
                     continue;
                 }
 
@@ -229,7 +257,7 @@ public sealed class FileChangeJournal
                     {
                         details.Add(current is null
                             ? $"跳过 #{entry.Id} {entry.Action} {entry.RelPath}：文件已被删除或移动，无法还原"
-                            : $"跳过 #{entry.Id} {entry.Action} {entry.RelPath}：文件在 Agent 改动后又被修改过（如需强制覆盖请加 --force）");
+                            : $"跳过 #{entry.Id} {entry.Action} {entry.RelPath}：文件在代理改动后又被修改过（如需强制覆盖请加 --force）");
                         continue;
                     }
                 }
@@ -238,7 +266,7 @@ public sealed class FileChangeJournal
                 {
                     Restore(entry);
                     details.Add($"已撤销 #{entry.Id} {entry.Action} {entry.RelPath}（{(entry.ExistedBefore ? "恢复为改动前内容" : "删除新建的文件")}）");
-                    _entries.RemoveAt(i);
+                    RemoveEntry(entry.Id);
                     undone++;
                 }
                 catch (Exception ex)
@@ -252,6 +280,15 @@ public sealed class FileChangeJournal
             details.Add("没有可撤销的文件改动。");
 
         return new UndoOutcome(undone, details);
+    }
+
+    private void RemoveEntry(int id)
+    {
+        lock (_gate)
+        {
+            var idx = _entries.FindIndex(e => e.Id == id);
+            if (idx >= 0) _entries.RemoveAt(idx);
+        }
     }
 
     /// <summary>清空日志（/reset 等场景）。</summary>
@@ -272,7 +309,8 @@ public sealed class FileChangeJournal
         var dir = Path.GetDirectoryName(entry.FullPath);
         if (!string.IsNullOrEmpty(dir))
             Directory.CreateDirectory(dir);
-        File.WriteAllBytes(entry.FullPath, entry.BeforeBytes ?? []);
+        // 撤销是往用户文件写回旧内容：同样不能写一半（否则撤销本身把文件毁了）
+        AtomicFile.WriteAllBytes(entry.FullPath, entry.BeforeBytes ?? []);
     }
 
     /// <summary>总快照超限时，从最旧的可撤销条目开始释放快照（标记为不可撤销）。</summary>

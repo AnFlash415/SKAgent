@@ -104,7 +104,7 @@ public static class ComponentLock
             var array = new JsonArray();
             foreach (var e in entries.OrderBy(e => e.Type, StringComparer.Ordinal).ThenBy(e => e.Name, StringComparer.OrdinalIgnoreCase))
             {
-                array.Add(new JsonObject
+                array.Add((JsonNode)new JsonObject
                 {
                     ["name"] = e.Name,
                     ["type"] = e.Type,
@@ -122,7 +122,7 @@ public static class ComponentLock
                 ["version"] = CurrentVersion,
                 ["components"] = array,
             };
-            File.WriteAllText(path, root.ToJsonString(WriteOptions), new UTF8Encoding(false));
+            AtomicFile.WriteAllText(path, root.ToJsonString(WriteOptions), new UTF8Encoding(false));
             return true;
         }
         catch (Exception ex)
@@ -221,7 +221,13 @@ public static class ComponentLock
     // 展示
     // ------------------------------------------------------------------
 
-    /// <summary>锁文件清单（/pm lock list）。</summary>
+    /// <summary>
+    /// 锁文件清单（/pm lock list）。**每行自带状态槽**，调用方原样 WriteLine 即可：
+    /// 分类标题 <c>* </c>、组件 <c>  - </c>、安装时间作为组件行的续行（4 列）。
+    ///
+    /// 旧版返回的是「分类裸文本 / 2 空格组件 / 6 空格安装于」，调用方再对每行 TrimStart
+    /// 统一套明细槽——三级层级被压平成一级，分类标题和组件长得一模一样，分不清谁属于谁。
+    /// </summary>
     public static string FormatList(IReadOnlyList<LockEntry> entries)
     {
         if (entries.Count == 0) return "锁文件为空（还没有通过 pm install 安装过组件）。";
@@ -230,23 +236,26 @@ public static class ComponentLock
         foreach (var group in entries.GroupBy(e => e.Type, StringComparer.OrdinalIgnoreCase)
                                      .OrderBy(g => g.Key, StringComparer.OrdinalIgnoreCase))
         {
-            sb.Append(group.Key switch
+            var items = group.OrderBy(e => e.Name, StringComparer.OrdinalIgnoreCase).ToList();
+            var title = group.Key switch
             {
                 "skill" => "技能",
                 "plugin" => "插件",
                 "tool" => "外部工具",
                 "mcp-stdio" or "mcp-http" => "MCP",
                 _ => group.Key,
-            }).Append('\n');
+            };
+            sb.Append(CommandOutput.Head($"{title}（{items.Count} 个）")).Append('\n');
 
-            foreach (var e in group.OrderBy(e => e.Name, StringComparer.OrdinalIgnoreCase))
+            foreach (var e in items)
             {
-                sb.Append("  ").Append(e.Name);
-                if (e.Version.Length > 0) sb.Append(" ").Append(e.Version);
+                sb.Append("  - ").Append(e.Name);
+                if (e.Version.Length > 0) sb.Append(' ').Append(e.Version);
                 if (e.Source.Length > 0) sb.Append("  [").Append(e.Source).Append(']');
                 if (e.Sha256.Length > 0) sb.Append("  ").Append(e.Sha256[..Math.Min(12, e.Sha256.Length)]).Append('…');
                 sb.Append('\n');
-                if (e.InstalledAt.Length > 0) sb.Append("      安装于 ").Append(e.InstalledAt).Append('\n');
+                if (e.InstalledAt.Length > 0)
+                    sb.Append(CommandOutput.Detail($"  安装于：{e.InstalledAt}")).Append('\n');
             }
         }
         return sb.ToString().TrimEnd('\n');

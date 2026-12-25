@@ -34,6 +34,9 @@ internal static class TerminalStyle
     internal static string Paint(string text, string sgr, bool? enabled = null)
         => (enabled ?? Enabled) && text.Length > 0 ? sgr + text + Reset : text;
 
+    /// <summary>用户自己的输入：亮青 + 加粗，与 Agent 的输出（正文 / 工具 / 提示）一眼分开。</summary>
+    internal static string UserInput(string text, bool? enabled = null) => Paint(text, "\x1b[1;96m", enabled);
+
     internal static string Accent(string text, bool? enabled = null) => Paint(text, Cyan, enabled);
     internal static string Success(string text, bool? enabled = null) => Paint(text, Green, enabled);
     internal static string Failure(string text, bool? enabled = null) => Paint(text, Red, enabled);

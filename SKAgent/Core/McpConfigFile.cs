@@ -19,11 +19,11 @@ namespace SKAgent.Core;
 /// 合并语义：<c>--strict-mcp-config</c> 时不读 appsettings 与持久化 mcp.json，只用这些文件；
 /// 否则在二者合并结果之上按名字覆盖，多个 <c>--mcp-config</c> 后出现的优先。
 /// </summary>
-public static class McpConfigFile
+public static partial class McpConfigFile
 {
     /// <summary>服务器名合法字符（与 mcp_add 一致，另允许大写便于兼容 Claude Code 配置）。</summary>
-    private static readonly Regex NamePattern =
-        new("^[A-Za-z0-9][A-Za-z0-9_\\-]{0,63}$", RegexOptions.Compiled);
+    [GeneratedRegex("^[A-Za-z0-9][A-Za-z0-9_\\-]{0,63}$")]
+    private static partial Regex NamePattern { get; }
 
     /// <summary>
     /// 解析一段 MCP 配置 JSON。<paramref name="source"/> 只用于错误信息（文件名 / "内联 JSON"）。

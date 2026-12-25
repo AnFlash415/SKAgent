@@ -1,0 +1,142 @@
+# SKAgent
+
+基于 **.NET 10** 的本地会话式编程 Agent（对标 Claude Code）。通过 OpenAI 兼容网关连接任意大模型，在本地项目中完成**读代码、改文件、跑命令、跑测试、查资料、连 MCP** 等任务；既支持全屏交互式终端对话，也支持 `-p` 无界面模式接入脚本与 CI。
+
+模型传输与工具层为**自写实现**（`SKAgent/Llm/`，已移除 Semantic Kernel 依赖），工具注册走**源生成器**、运行时零反射，支持 **Native AOT** 发布为单个可执行文件。
+
+## 核心特性
+
+### 会话与终端体验
+
+- **三区终端布局**：上方回滚区 / 中间 dock（任务清单、命令候选、历史搜索、选项模态）/ 底部常驻输入栏；全屏备用屏 + 应用内滚动与鼠标拖选复制。
+- **流式输出**：Markdown 增量渲染、语法高亮、GFM 表格盒线排版；思考与工具的实时计时行、并行工具调用树。
+- **交互细节**：vim 输入模式、`Ctrl+R` 反向搜索、命令自动补全、输入历史、`Ctrl+V` 粘贴文本/截图、多行输入、`@文件` 引用、`@session` 跨会话引用。
+- **会话管理**：自动落盘 JSONL、`--resume` / `--continue` 续聊、`--fork-session` 派生会话、`/sessions`、`/search`、`/export`、`/stats`、`/usage`、`/cost`。
+- **输入中途参与**：任务执行期间可以直接发消息或回答澄清；长前台命令在用户开口时自动转入后台，稍后用 `wait_command` 取回完整结果。
+- **上下文管理**：真实 `prompt_tokens` 校准、自动压缩与摘要、结构性折叠、上下文分类明细（`/context`）。
+
+### 工具与能力
+
+- **文件**：`read_file` / `write_file` / `edit_file` / `append_file` / `delete_file` / `copy_file`，diff 预览、编码自动识别（UTF-8 / GBK）、写入前先读后写与灾难性缩减护栏。
+- **检索**：`grep` / `glob` / `strings` / `file_outline` / `replace_in_files` / `repo_overview` / `read_json_path`。
+- **命令与构建**：`run_command`（前台/后台/超时/中断）、`run_build` / `run_tests` / `run_lint`（自动识别 .NET / Node / Python / Go / Rust 等生态）、命令护栏与危险命令识别。
+- **技能 / 外部工具 / 知识库**：`SKILL.md` 技能按需加载、`.skagent/Tool/` 第三方可执行工具登记与经验沉淀、按分类长期记忆（`list_knowledge` / `read_knowledge` / `note_knowledge`）。
+- **MCP**：官方 C# SDK 接入 stdio / HTTP 服务器，支持运行时自管理（`mcp_list` / `mcp_add` / `mcp_remove`）、资源与提示模板读取、长调用进度展示。
+- **子代理与工作流**：`invoke_subagent` / `invoke_subagents` 并行子代理；`run_workflow` DAG 工作流（校验、限流、失败传播）。
+- **Git 协作**：`/review`（确定性规则 + 模型复核自检）、`/commit`、`/pr`、`/pr-comments`、`/worktree`、`/diff`、`/undo`、`/rewind code`。
+- **联网与多模态**：`web_search` / `web_fetch` / `http_get` / `http_post`；图片输入与 `view_image`（截图、剪贴板图片、路径图片）。
+- **交互协议**：`clarify` / `ask_questions` 选项提问（支持 ASCII 排版预览分栏）、`todo_write` 任务清单、`present` 交付声明、`show_intent` 计划先行。
+- **扩展**：Claude Code 兼容插件（`.claude-plugin/plugin.json`）、自定义斜杠命令（`.skagent/Commands/*.md`）、命名子代理（`.skagent/Agents/*.md`）、生命周期钩子、工具权限规则、输出风格、状态栏模板、`/pm` 包管理。
+
+### 无界面模式
+
+对标 `claude -p`：执行一条指令后退出，stdout 为纯结果、日志走 stderr，适合脚本 / CI / 管道。
+
+```bash
+# 纯文本结果
+dotnet run -c Release -- -p "列出当前目录的文件"
+
+# 结构化 JSON 结果
+dotnet run -c Release -- -p "统计 src 下的 .cs 文件数" --output-format json
+
+# 组合：限制步数、只读工具白名单、指定模型、续聊既有会话
+dotnet run -c Release -- -p "总结上次的改动" \
+  --max-turns 10 --allowed-tools "read_file,grep,glob,git_diff" \
+  --model deepseek-v4-flash --resume 20261024-120000
+```
+
+更多参数：`--input-format stream-json`、`--output-format stream-json`、`--fallback-model`、`--max-budget-usd`、`--json-schema`、`--permission-mode`、`--append-system-prompt`、`--mcp-config`、`--debug`、`--version` 等，详见 [SKAgent/README.md](SKAgent/README.md)。
+
+## 项目结构
+
+```
+.
+├── SKAgent/                 # 主体：.NET 10 控制台会话 Agent
+│   ├── Core/                #   会话循环、上下文、配置、权限、会话存储、终端 UI、护栏等
+│   ├── Llm/                 #   自写模型栈：ChatTypes / OpenAiWire / ChatClient / ToolRegistry / ToolBinding
+│   ├── Plugins/             #   注册给模型的内置工具（文件、命令、构建、Git、Web、MCP、子代理…）
+│   ├── .skagent/            #   随程序分发的资产：Skills / Tool / Commands / Agents / Knowledge
+│   ├── appsettings.json     #   Agent 配置（模型网关地址、模型名、目录、限额等）
+│   └── SKAgent.md           #   外置核心系统提示词
+├── SKAgent.Generators/      # 源生成器：为 [Tool] 生成 Schema / 绑定代码 / 契约表（无运行时反射）
+├── E2ETest/                 # 端到端验证：离线用例 Cases/PartNN.cs + 网关对话
+├── scripts/                 # 本地 CI：ci.ps1（Windows）/ ci.sh（Linux, macOS）
+├── Directory.Build.props    # 全仓编译基线（Nullable / 分析器 / 语言版本）
+└── SKAgent.slnx             # 解决方案
+```
+
+更详细的模块说明、设计取舍与踩坑记录见 [SKAgent/README.md](SKAgent/README.md)。
+
+## 环境要求
+
+- **.NET 10 SDK**（目标框架 `net10.0`，SDK 9 及以下无法构建）
+- Windows 10+ / Linux / macOS（发布配置面向 `win-x64`；构建与离线测试跨平台）
+- 一个 **OpenAI 兼容网关**（本地或远程），例如 `http://127.0.0.1:8318/v1`
+- 可选：`git`（Git 相关命令）、`gh`（`/pr`、`/pr-comments`）、Node.js（`npx` 启动的 MCP 服务器）
+
+## 快速开始
+
+1. 配置模型网关 — 编辑 `SKAgent/appsettings.json`：
+
+```json
+{
+  "AgentSettings": {
+    "BaseUrl": "http://127.0.0.1:8318/v1",
+    "ApiKey": "your-api-key",
+    "Model": "your-model-name"
+  }
+}
+```
+
+也可以在运行期用分层设置覆盖（`.skagent/settings.json`、`.skagent/settings.local.json`）或用 `/config`、`/model` 修改。
+
+2. 构建并运行：
+
+```bash
+dotnet build SKAgent.slnx -c Release
+cd SKAgent && dotnet run -c Release
+```
+
+启动后进入交互式对话，输入 `/help` 查看全部斜杠命令，`/exit` 退出。
+
+3. 发布（self-contained，可拷到没有 .NET 的机器）：
+
+```bash
+# win-x64 + ReadyToRun 预编译（启动快）
+dotnet publish SKAgent -c Release -p:PublishProfile=win-x64-r2r
+
+# Native AOT 单个本机 exe（需 MSVC 链接器：VS 或 Build Tools 的「使用 C++ 的桌面开发」）
+dotnet publish SKAgent -c Release -p:PublishProfile=win-x64-aot
+```
+
+产物位于 `SKAgent/bin/Release/net10.0/publish/win-x64-r2r/`（或 `win-x64-aot/`）。
+
+## 测试与本地 CI
+
+`E2ETest` 直接编译 SKAgent 源文件做端到端断言（离线用例约 400 组、2100+ 条断言，覆盖工具、终端渲染、上下文、权限、会话、插件等）：
+
+```bash
+cd E2ETest
+dotnet run -c Release -- --plugin   # 仅离线用例（无需网关）
+dotnet run -c Release -- --chat     # 仅网关对话（需网关可用）
+dotnet run -c Release               # 全部
+```
+
+本地 CI（构建 + 离线 E2E，可选发布冒烟）：
+
+```bash
+powershell -ExecutionPolicy Bypass -File scripts/ci.ps1   # -SkipTests / -Publish
+bash scripts/ci.sh                                        # --skip-tests / --publish
+```
+
+判定只认末尾 `【结果汇总】OK … · FAIL … · SKIP … · 用例组 …` 一行，FAIL 为 0 且构建 0 错误即通过；日志在 `artifacts/`。
+
+## 说明
+
+- 运行状态（会话、检查点、知识库、MCP 配置等）默认存放在用户目录 `~/.skagent/<项目键>/`，不会污染项目仓库。
+- `appsettings.json` 里的 `BaseUrl` / `ApiKey` / `Model` 为本地开发占位示例，请替换为自己的网关与密钥。
+- 项目遵循 `.gitignore` 忽略构建产物、临时目录与本地设置；`CLAUDE.md` 与 `.claude/` 属于本机开发约定，不随源码分发。
+
+## 许可证
+
+本项目基于 [Apache License 2.0](LICENSE) 开源（Copyright 2026 anflash）。

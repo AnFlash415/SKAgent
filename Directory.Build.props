@@ -1,0 +1,35 @@
+<Project>
+
+  <!--
+    全仓编译基线（SKAgent + E2ETest 共用）。
+
+    为什么放这里：以前每个 csproj 各写一份 PropertyGroup，新增项目时容易漏掉
+    Nullable / ImplicitUsings / 分析器设置，于是同一份代码在不同项目里报不同的警告。
+    集中到 Directory.Build.props 后，项目文件只保留自身特有的配置（版本号、包引用、拷贝项）。
+
+    刻意**不**开 TreatWarningsAsErrors：现存代码里还有历史遗留的低危提示，
+    一上来就把警告变错误会让构建直接失败。先在 CI/本地把警告清干净，再考虑收紧。
+  -->
+  <PropertyGroup>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+
+    <!--
+      分析器基线：显式打开，防止某个 csproj 或后来的改动把它关掉。
+      级别刻意停在 latest（SDK 默认的「已默认启用」集合），**不**用 latest-recommended：
+      实测后者在本仓库产生约 1800 条警告（CA1305 ToString 缺 IFormatProvider 1096 条、
+      CA1310 208 条、CA1861 126 条…），绝大多数是中文输出/性能微优化的既有写法，
+      一次性全压上去只会让人习惯性忽略警告。要收紧就按规则逐条评估：
+      先 <AnalysisLevel>latest-recommended</AnalysisLevel> 单独跑一遍，挑出真有价值且
+      当前未命中的规则用 <WarningsAsErrors> 点名，而不是整体提级。
+    -->
+    <EnableNETAnalyzers>true</EnableNETAnalyzers>
+    <AnalysisLevel>latest</AnalysisLevel>
+    <AnalysisMode>Default</AnalysisMode>
+
+    <!-- 代码风格规则不参与构建（否则格式化偏好会变成一堆构建警告） -->
+    <EnforceCodeStyleInBuild>false</EnforceCodeStyleInBuild>
+  </PropertyGroup>
+
+</Project>

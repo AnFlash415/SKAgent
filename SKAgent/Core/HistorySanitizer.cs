@@ -1,5 +1,4 @@
-using Microsoft.SemanticKernel;
-using Microsoft.SemanticKernel.ChatCompletion;
+using SKAgent.Llm;
 
 namespace SKAgent.Core;
 

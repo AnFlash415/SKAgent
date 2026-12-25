@@ -37,6 +37,13 @@ public sealed class ReadRegistry
     private readonly Dictionary<string, (ReadState Coverage, Snapshot Snap)> _reads =
         new(StringComparer.OrdinalIgnoreCase);
 
+    /// <summary>
+    /// 分段读取覆盖过的行区间（同一文件版本内累计）。read_file 单次只返回约 1.1 万字符，
+    /// 中等大小的文件要分几段读完——各段拼起来覆盖了 1..总行数，就等同于整篇读过。
+    /// </summary>
+    private readonly Dictionary<string, (Snapshot Snap, List<(int From, int To)> Ranges)> _ranges =
+        new(StringComparer.OrdinalIgnoreCase);
+
     /// <summary>已登记的文件数（测试与 /status 用）。</summary>
     public int Count
     {
@@ -72,6 +79,58 @@ public sealed class ReadRegistry
                     : ReadState.Partial;
             _reads[path] = (coverage, snap);
         }
+    }
+
+    /// <summary>
+    /// 登记一次分段读取覆盖的行区间 [<paramref name="fromLine"/>, <paramref name="toLine"/>]（1 基、闭区间）。
+    /// 同一文件版本下各段并起来覆盖了 1..<paramref name="totalLines"/> → 升级为 <see cref="ReadState.Complete"/>。
+    /// 文件版本变了就从头累计（旧区间对应的内容已经不是现在这份）。返回登记后的覆盖度。
+    /// </summary>
+    public ReadState RecordRange(string fullPath, int fromLine, int toLine, int totalLines)
+    {
+        var path = Normalize(fullPath);
+        if (path is null || fromLine < 1 || toLine < fromLine || totalLines < 1)
+            return path is null ? ReadState.None : Check(path);
+
+        Snapshot snap;
+        try
+        {
+            var info = new FileInfo(path);
+            if (!info.Exists)
+                return ReadState.None;
+            snap = new Snapshot(info.Length, info.LastWriteTimeUtc);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
+        {
+            return ReadState.None;
+        }
+
+        lock (_gate)
+        {
+            if (!_ranges.TryGetValue(path, out var entry) || entry.Snap != snap)
+                entry = (snap, []);
+            entry.Ranges.Add((fromLine, Math.Min(toLine, totalLines)));
+            _ranges[path] = entry;
+
+            if (CoversAll(entry.Ranges, totalLines))
+                _reads[path] = (ReadState.Complete, snap);
+            else if (!_reads.TryGetValue(path, out var prev) || prev.Snap != snap || prev.Coverage != ReadState.Complete)
+                _reads[path] = (ReadState.Partial, snap);
+            return _reads[path].Coverage;
+        }
+    }
+
+    /// <summary>区间并集是否覆盖 1..<paramref name="totalLines"/>。</summary>
+    internal static bool CoversAll(IEnumerable<(int From, int To)> ranges, int totalLines)
+    {
+        var next = 1;
+        foreach (var (from, to) in ranges.OrderBy(r => r.From))
+        {
+            if (from > next) return false;
+            next = Math.Max(next, to + 1);
+            if (next > totalLines) return true;
+        }
+        return next > totalLines;
     }
 
     /// <summary>查询当前状态：没读过 / 只读了一部分 / 整篇读过 / 读过但已过期。</summary>
@@ -115,13 +174,21 @@ public sealed class ReadRegistry
         var path = Normalize(fullPath);
         if (path is null)
             return;
-        lock (_gate) _reads.Remove(path);
+        lock (_gate)
+        {
+            _reads.Remove(path);
+            _ranges.Remove(path);
+        }
     }
 
     /// <summary>清空全部登记（会话结束或测试用）。</summary>
     public void Clear()
     {
-        lock (_gate) _reads.Clear();
+        lock (_gate)
+        {
+            _reads.Clear();
+            _ranges.Clear();
+        }
     }
 
     private static string? Normalize(string? fullPath)

@@ -1,0 +1,1986 @@
+[
+  {
+    "type": "function",
+    "function": {
+      "description": "列出当前项目所有可用的技能（技能名 + 简介）。",
+      "name": "SkillRegistryPlugin-list_skills",
+      "parameters": {
+        "type": "object",
+        "required": [],
+        "properties": {}
+      },
+      "strict": false
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "description": "读取某个技能的完整内容。技能名为技能目录名，如 code-review。返回首行是技能目录（正文里的相对路径相对于它）。",
+      "name": "SkillRegistryPlugin-read_skill",
+      "parameters": {
+        "type": "object",
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "name": {
+            "description": "技能目录名（skills/<name>/SKILL.md）",
+            "type": "string"
+          }
+        }
+      },
+      "strict": false
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "description": "根据需求创建一个新技能。name 为技能目录名（小写连字符），description 为一句简介，content 为技能正文 Markdown。",
+      "name": "SkillRegistryPlugin-create_skill",
+      "parameters": {
+        "type": "object",
+        "required": [
+          "name",
+          "description",
+          "content"
+        ],
+        "properties": {
+          "name": {
+            "description": "技能目录名（小写字母/数字/连字符/下划线）",
+            "type": "string"
+          },
+          "description": {
+            "description": "技能简介",
+            "type": "string"
+          },
+          "content": {
+            "description": "技能文件正文（Markdown，建议包含 # 技能名、## 用途、## 步骤等）",
+            "type": "string"
+          }
+        }
+      },
+      "strict": false
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "description": "覆盖更新某个技能的 SKILL.md 内容。name 为已有技能目录名；content 为新的完整技能正文 Markdown（可含 frontmatter）。",
+      "name": "SkillRegistryPlugin-edit_skill",
+      "parameters": {
+        "type": "object",
+        "required": [
+          "name",
+          "content"
+        ],
+        "properties": {
+          "name": {
+            "description": "已有技能目录名（如 code-review）",
+            "type": "string"
+          },
+          "content": {
+            "description": "新的技能正文 Markdown（完整覆盖，可含 --- name/description --- frontmatter）",
+            "type": "string"
+          }
+        }
+      },
+      "strict": false
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "description": "删除某个技能（移除其 Skills/<name>/ 目录与 SKILL.md）。模型调用即代表用户意图，不再逐次确认。",
+      "name": "SkillRegistryPlugin-delete_skill",
+      "parameters": {
+        "type": "object",
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "name": {
+            "description": "要删除的技能目录名（如 code-review）",
+            "type": "string"
+          }
+        }
+      },
+      "strict": false
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "description": "扫描项目代码/文档，自动提炼生成一个技能并保存。name 为技能目录名，description 为简介。",
+      "name": "SkillRegistryPlugin-generate_skill_from_project",
+      "parameters": {
+        "type": "object",
+        "required": [
+          "name",
+          "description"
+        ],
+        "properties": {
+          "name": {
+            "description": "技能目录名（小写连字符）",
+            "type": "string"
+          },
+          "description": {
+            "description": "技能简介",
+            "type": "string"
+          }
+        }
+      },
+      "strict": false
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "description": "列出所有已登记的外部工具（工具名 + 类型 + 简介 + 能力）。外部工具是 Tool/ 目录下登记的第三方可执行程序，如 ffmpeg（视频处理）、qdrant（向量库服务）。",
+      "name": "ToolRegistryPlugin-list_tools",
+      "parameters": {
+        "type": "object",
+        "required": [],
+        "properties": {}
+      },
+      "strict": false
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "description": "读取某外部工具的完整登记信息（工具名、类型、可执行入口、service 端点、用途、能力、使用示例），若存在 NOTES.md 会一并附上历史使用经验。",
+      "name": "ToolRegistryPlugin-read_tool",
+      "parameters": {
+        "type": "object",
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "name": {
+            "description": "已登记的工具名，如 ffmpeg / qdrant",
+            "type": "string"
+          }
+        }
+      },
+      "strict": false
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "description": "记录一次使用某外部工具的经验/新用法/踩坑到 Tool/<name>/NOTES.md。若类似内容已存在则不重复记录。",
+      "name": "ToolRegistryPlugin-note_tool_usage",
+      "parameters": {
+        "type": "object",
+        "required": [
+          "name",
+          "note"
+        ],
+        "properties": {
+          "name": {
+            "description": "已登记的工具名，如 ffmpeg / qdrant",
+            "type": "string"
+          },
+          "note": {
+            "description": "本次经验内容（简练一句话或短段，如：转多段视频请用 -f concat 而非逐个拼接）",
+            "type": "string"
+          }
+        }
+      },
+      "strict": false
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "description": "执行一个已登记的外部工具。executable 型返回运行输出；service 型在后台启动服务并返回 PID 与 endpoint（随后用 http_get/http_post 访问其 API）。",
+      "name": "ToolRegistryPlugin-run_tool",
+      "parameters": {
+        "type": "object",
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "name": {
+            "description": "已登记的工具名，如 ffmpeg",
+            "type": "string"
+          },
+          "arguments": {
+            "description": "传给工具的启动/运行参数（命令参数/命令行，可为空）",
+            "type": "string"
+          },
+          "timeoutMs": {
+            "description": "executable 型执行超时毫秒数，默认 30000 (default value: 30000)",
+            "type": "integer"
+          }
+        }
+      },
+      "strict": false
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "description": "注销一个已登记的外部工具：从 tools.json 移除其登记条目（不删除 Tool/<name>/ 目录）。若该工具是运行中的 service，会先停止。",
+      "name": "ToolRegistryPlugin-unregister_tool",
+      "parameters": {
+        "type": "object",
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "name": {
+            "description": "要注销的工具名，如 ffmpeg / qdrant",
+            "type": "string"
+          }
+        }
+      },
+      "strict": false
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "description": "停止一个已登记的后台服务型（service）工具：杀掉对应后台进程并移除记录。",
+      "name": "ToolRegistryPlugin-stop_tool",
+      "parameters": {
+        "type": "object",
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "name": {
+            "description": "已登记的 service 型工具名，如 qdrant",
+            "type": "string"
+          }
+        }
+      },
+      "strict": false
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "description": "列出知识库所有分类（知识分类名 + 文件大小 + 条目数）。知识库是代理通过学习沉淀的可复用经验，每分类一个 Markdown 文件。",
+      "name": "KnowledgePlugin-list_knowledge",
+      "parameters": {
+        "type": "object",
+        "required": [],
+        "properties": {}
+      },
+      "strict": false
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "description": "读取知识库某个分类的完整内容（该类目下沉淀的可复用经验/结论/踩坑）。分类名可用 list_knowledge 查看。",
+      "name": "KnowledgePlugin-read_knowledge",
+      "parameters": {
+        "type": "object",
+        "required": [
+          "category"
+        ],
+        "properties": {
+          "category": {
+            "description": "知识分类名，如 网络知识 / python开发经验",
+            "type": "string"
+          }
+        }
+      },
+      "strict": false
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "description": "把一条学习到的可复用经验/新命令/技巧/踩坑/常用结论记录到知识库的某个分类（如 网络知识）。若类似内容已存在则不重复记录。",
+      "name": "KnowledgePlugin-note_knowledge",
+      "parameters": {
+        "type": "object",
+        "required": [
+          "category",
+          "content"
+        ],
+        "properties": {
+          "category": {
+            "description": "知识分类名，如 网络知识 / python开发经验。中文/字母/数字/下划线/连字符，最多 32 字符",
+            "type": "string"
+          },
+          "content": {
+            "description": "经验内容（简练一句话或短段，如：网络问题先查 DNS，再用 ping 定位）",
+            "type": "string"
+          }
+        }
+      },
+      "strict": false
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "description": "读取指定文本文件的内容，自动识别 UTF-8 / GBK 编码。单次最多返回 2000 行或约 1.1 万字符（按整行切，先到先切）；文件更大时返回内容末尾会提示总行数与继续读取的 offset，需要后续内容就用 offset/limit 分段读取，不要试图一次读完。开始读之前先判断是否该定位：按名字找内容用 grep，只看结构用 file_outline，再用 offset+limit 只读命中的那几行。",
+      "name": "FileSystemPlugin-read_file",
+      "parameters": {
+        "type": "object",
+        "required": [
+          "path"
+        ],
+        "properties": {
+          "path": {
+            "description": "文件路径（相对基础目录，如 docs/example.txt）",
+            "type": "string"
+          },
+          "encoding": {
+            "description": "可选：指定编码，如 utf-8 / gbk / gb2312 / unicode / utf-16。留空则自动识别（UTF-8 优先，失败回退 GBK）",
+            "type": "string"
+          },
+          "offset": {
+            "description": "可选：起始行号（1 基），默认 1。读取大文件的后半段时使用 (default value: 1)",
+            "type": "integer"
+          },
+          "limit": {
+            "description": "可选：最多读取的行数，默认 2000；0 表示用默认值 (default value: 0)",
+            "type": "integer"
+          }
+        }
+      },
+      "strict": false
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "description": "将文本内容写入指定文件（覆盖已存在的内容）。只想改其中一部分时不要用它，改用 edit_file 局部替换。",
+      "name": "FileSystemPlugin-write_file",
+      "parameters": {
+        "type": "object",
+        "required": [
+          "path",
+          "content"
+        ],
+        "properties": {
+          "path": {
+            "description": "文件路径（相对基础目录）",
+            "type": "string"
+          },
+          "content": {
+            "description": "要写入的文件内容",
+            "type": "string"
+          },
+          "allowShrink": {
+            "description": "确认本次是有意大幅精简（新内容不足原文件的一半）时传 true，否则会被拦下；默认 false。只想改一部分请改用 edit_file (default value: False)",
+            "type": "boolean"
+          }
+        }
+      },
+      "strict": false
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "description": "对已有文件做局部精确替换（修改文件优先用这个，不要整篇重写，整篇重写容易悄悄丢占位符/字段）。edits 里每个 oldText 必须与当前文件原文完全一致且在文件中唯一；多个编辑互不重叠，全部基于原始内容匹配后一次性写入。任一片段找不到或不唯一则整批拒绝、文件不动。写回保持原文件编码。",
+      "name": "FileSystemPlugin-edit_file",
+      "parameters": {
+        "type": "object",
+        "required": [
+          "path",
+          "edits"
+        ],
+        "properties": {
+          "path": {
+            "description": "文件路径（相对基础目录）",
+            "type": "string"
+          },
+          "edits": {
+            "description": "要应用的编辑列表（每个元素包含 oldText 与 newText）",
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "oldText": {
+                  "description": "要在原文件中被替换的原文片段，必须与当前文件内容完全一致，且在整个文件中只出现一次",
+                  "type": "string"
+                },
+                "newText": {
+                  "description": "替换后的新文本；空字符串表示删除该片段",
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      },
+      "strict": false
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "description": "向指定文件追加文本内容（文件不存在时创建）。",
+      "name": "FileSystemPlugin-append_file",
+      "parameters": {
+        "type": "object",
+        "required": [
+          "path",
+          "content"
+        ],
+        "properties": {
+          "path": {
+            "description": "文件路径（相对基础目录）",
+            "type": "string"
+          },
+          "content": {
+            "description": "要追加的文本内容",
+            "type": "string"
+          }
+        }
+      },
+      "strict": false
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "description": "列出指定目录下的文件与子目录名称。需要大小/修改时间时传 detail=\"basic\"；需要按新旧排序时传 sort=\"time\"。",
+      "name": "FileSystemPlugin-list_files",
+      "parameters": {
+        "type": "object",
+        "required": [],
+        "properties": {
+          "dir": {
+            "description": "目录路径（相对基础目录，空为根目录）",
+            "type": "string"
+          },
+          "detail": {
+            "description": "可选：names（默认，只列名字）或 basic（文件带大小与修改时间） (default value: names)",
+            "type": "string"
+          },
+          "sort": {
+            "description": "可选：name（默认，按名字）或 time（按修改时间从新到旧） (default value: name)",
+            "type": "string"
+          }
+        }
+      },
+      "strict": false
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "description": "删除指定文件。",
+      "name": "FileSystemPlugin-delete_file",
+      "parameters": {
+        "type": "object",
+        "required": [
+          "path"
+        ],
+        "properties": {
+          "path": {
+            "description": "文件路径（相对基础目录）",
+            "type": "string"
+          }
+        }
+      },
+      "strict": false
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "description": "复制文件（按字节复制，二进制安全，不会重新编码）。自动创建目标父目录；目标已存在时默认覆盖（overwrite=false 则拒绝）。用于复制模型、图片、压缩包等二进制文件。",
+      "name": "FileSystemPlugin-copy_file",
+      "parameters": {
+        "type": "object",
+        "required": [
+          "source",
+          "destination"
+        ],
+        "properties": {
+          "source": {
+            "description": "源文件路径（相对基础目录）",
+            "type": "string"
+          },
+          "destination": {
+            "description": "目标文件路径（相对基础目录）",
+            "type": "string"
+          },
+          "overwrite": {
+            "description": "目标已存在时是否覆盖（默认 true） (default value: True)",
+            "type": "boolean"
+          }
+        }
+      },
+      "strict": false
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "description": "返回当前代理可访问的文件基础目录绝对路径。",
+      "name": "FileSystemPlugin-get_base_path",
+      "parameters": {
+        "type": "object",
+        "required": [],
+        "properties": {}
+      },
+      "strict": false
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "description": "读取 JSON 文件的指定字段并返回其 JSON 片段（JSONPath 子集：点号导航字段、[编号] 下标导航数组，如 ContractInfo.LegalRep 或 items[0].name），避免把整个大 JSON 全文塞进上下文。用于快速核对接口返回/配置中的具体字段。",
+      "name": "FileSystemPlugin-read_json_path",
+      "parameters": {
+        "type": "object",
+        "required": [
+          "path",
+          "jsonPath"
+        ],
+        "properties": {
+          "path": {
+            "description": "JSON 文件路径（相对基础目录）",
+            "type": "string"
+          },
+          "jsonPath": {
+            "description": "字段路径，支持点号与下标，如 ContractInfo.LegalRep 或 items[0].name",
+            "type": "string"
+          }
+        }
+      },
+      "strict": false
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "description": "对比源模板与产物文件的占位符（默认 {{...}}）是否完整保留，返回缺失/多出的清单，供生成模板后客观自检。源是含多份模板的大 JSON 时，必须用 sourceJsonPath 指定对应片段（如 EmployeeFiles.RichText）；不指定则按整份文件比较，会把其它片段的占位符算成 missing，看不出本模板真实丢了什么。",
+      "name": "FileSystemPlugin-check_placeholder_diff",
+      "parameters": {
+        "type": "object",
+        "required": [
+          "sourcePath",
+          "outputPath"
+        ],
+        "properties": {
+          "sourcePath": {
+            "description": "源模板文件路径（相对基础目录）",
+            "type": "string"
+          },
+          "outputPath": {
+            "description": "产物文件路径（相对基础目录）",
+            "type": "string"
+          },
+          "pattern": {
+            "description": "可选：占位符正则（默认匹配 {{...}}），亦可自定义如 \\d+ 风格 (default value: \\{\\{[^}]+\\}\\})",
+            "type": "string"
+          },
+          "sourceJsonPath": {
+            "description": "可选：源是 JSON 时只取该路径的片段再比较（点号+下标，如 EmployeeFiles.RichText）。多文档源必须指定，否则整份比较会把别的文档的占位符算成 missing。",
+            "type": "string"
+          }
+        }
+      },
+      "strict": false
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "description": "读取 Jupyter 笔记本（.ipynb）：不传 cellIndex 时列出全部单元格（下标/类型/行数/首行摘要）；传 cellIndex 时返回该单元格的完整源码。",
+      "name": "FileSystemPlugin-notebook_read",
+      "parameters": {
+        "type": "object",
+        "required": [
+          "path"
+        ],
+        "properties": {
+          "path": {
+            "description": "笔记本路径（相对基础目录，.ipynb）",
+            "type": "string"
+          },
+          "cellIndex": {
+            "description": "可选：单元格下标（从 0 开始）；不传或 -1 表示只列清单 (default value: -1)",
+            "type": "integer"
+          }
+        }
+      },
+      "strict": false
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "description": "替换 Jupyter 笔记本中某个单元格的源码（可选同时改单元格类型 code/markdown/raw）。只改目标单元格，其它单元格与元数据原样保留；修改 code 单元格源码会清空该单元格的 outputs 与 execution_count。",
+      "name": "FileSystemPlugin-notebook_edit",
+      "parameters": {
+        "type": "object",
+        "required": [
+          "path",
+          "cellIndex"
+        ],
+        "properties": {
+          "path": {
+            "description": "笔记本路径（相对基础目录，.ipynb）",
+            "type": "string"
+          },
+          "cellIndex": {
+            "description": "单元格下标（从 0 开始）",
+            "type": "integer"
+          },
+          "source": {
+            "description": "新的源码；只改类型时留空",
+            "type": "string"
+          },
+          "cellType": {
+            "description": "可选：新类型 code / markdown / raw；不改类型时留空",
+            "type": "string"
+          }
+        }
+      },
+      "strict": false
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "description": "在 Jupyter 笔记本的指定位置插入新单元格（index 等于单元格数表示追加到末尾）。cellType 默认 code，可选 markdown / raw。",
+      "name": "FileSystemPlugin-notebook_insert",
+      "parameters": {
+        "type": "object",
+        "required": [
+          "path",
+          "index",
+          "source"
+        ],
+        "properties": {
+          "path": {
+            "description": "笔记本路径（相对基础目录，.ipynb）",
+            "type": "string"
+          },
+          "index": {
+            "description": "插入位置（从 0 开始；等于单元格数表示追加到末尾）",
+            "type": "integer"
+          },
+          "source": {
+            "description": "新单元格源码",
+            "type": "string"
+          },
+          "cellType": {
+            "description": "单元格类型：code（默认）/ markdown / raw (default value: code)",
+            "type": "string"
+          }
+        }
+      },
+      "strict": false
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "description": "删除 Jupyter 笔记本中的一个单元格（下标从 0 开始）。其它单元格与元数据原样保留。",
+      "name": "FileSystemPlugin-notebook_delete",
+      "parameters": {
+        "type": "object",
+        "required": [
+          "path",
+          "cellIndex"
+        ],
+        "properties": {
+          "path": {
+            "description": "笔记本路径（相对基础目录，.ipynb）",
+            "type": "string"
+          },
+          "cellIndex": {
+            "description": "要删除的单元格下标（从 0 开始）",
+            "type": "integer"
+          }
+        }
+      },
+      "strict": false
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "description": "在文件中按正则搜索文本内容。outputMode=content（默认）返回「文件:行号: 内容」；files 只返回命中的文件路径；count 返回每个文件的命中处数。递归搜索并自动跳过 bin/obj/.git/node_modules 等目录与二进制文件。path 可以指向目录（递归）或单个文件（只搜该文件，此时忽略 glob）。定位某个标识符/字符串/字段在哪些文件里出现时优先用它，不要逐个 read_file 翻；context 可带出上下各 N 行。",
+      "name": "FileSystemPlugin-grep",
+      "parameters": {
+        "type": "object",
+        "required": [
+          "pattern"
+        ],
+        "properties": {
+          "pattern": {
+            "description": "正则表达式（.NET 语法）",
+            "type": "string"
+          },
+          "path": {
+            "description": "可选：搜索起始目录或单个文件（相对基础目录），默认整个基础目录",
+            "type": "string"
+          },
+          "glob": {
+            "description": "可选：只搜匹配该通配符的文件，如 *.cs 或 src/**/*.ts，默认 * (default value: *)",
+            "type": "string"
+          },
+          "maxResults": {
+            "description": "可选：最多返回多少条匹配（files 模式为文件数上限），默认 200 (default value: 200)",
+            "type": "integer"
+          },
+          "ignoreCase": {
+            "description": "可选：是否忽略大小写，默认 true (default value: True)",
+            "type": "boolean"
+          },
+          "outputMode": {
+            "description": "可选：输出模式 content（内容+行号）/ files（仅文件路径）/ count（每文件命中数），默认 content (default value: content)",
+            "type": "string"
+          },
+          "context": {
+            "description": "可选：内容模式下每处匹配前后各带的上下文行数，默认 0（最多 5） (default value: 0)",
+            "type": "integer"
+          }
+        }
+      },
+      "strict": false
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "description": "按通配符查找文件路径，返回相对路径列表。支持 **（任意层目录）、*（文件名片段）、?（单个字符），如 **/*.csproj、src/**/*.ts。path 可以指向目录（递归查找）或单个文件（只判断它是否匹配）。按名字找文件时用它，不要用 list_files 逐层翻目录。默认跳过 node_modules、.nuget、site-packages 等依赖目录以控制耗时；要连依赖目录一起搜（找某个包的入口/清单）时传 includeDependencies=true。",
+      "name": "FileSystemPlugin-glob",
+      "parameters": {
+        "type": "object",
+        "required": [
+          "pattern"
+        ],
+        "properties": {
+          "pattern": {
+            "description": "通配符模式，如 **/*.cs 或 docs/*.md；不含 / 时只匹配文件名（如 *.json）",
+            "type": "string"
+          },
+          "path": {
+            "description": "可选：搜索起始目录或单个文件（相对基础目录），默认整个基础目录",
+            "type": "string"
+          },
+          "maxResults": {
+            "description": "可选：最多返回多少个路径，默认 500 (default value: 500)",
+            "type": "integer"
+          },
+          "includeDependencies": {
+            "description": "可选：是否连 node_modules / .nuget / site-packages 等依赖目录一起找，默认 false（跳过）。找依赖包里的文件时传 true (default value: False)",
+            "type": "boolean"
+          }
+        }
+      },
+      "strict": false
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "description": "生成项目结构概览：目录树（默认 3 层）、文件总数与总大小、按扩展名的分布、疑似入口/关键文件。自动跳过 bin/obj/.git/node_modules/.agent-tmp 等目录。了解代码库结构时优先用它，不要逐个目录 list_files。",
+      "name": "FileSystemPlugin-repo_overview",
+      "parameters": {
+        "type": "object",
+        "required": [],
+        "properties": {
+          "path": {
+            "description": "可选：起始目录（相对基础目录），默认整个基础目录",
+            "type": "string"
+          },
+          "depth": {
+            "description": "可选：目录树展开层级，默认 3（1-8）；只影响展示，不影响统计 (default value: 3)",
+            "type": "integer"
+          },
+          "maxEntries": {
+            "description": "可选：目录树最多显示多少条目，默认 200（1-2000） (default value: 200)",
+            "type": "integer"
+          },
+          "stats": {
+            "description": "可选：是否输出扩展名分布与关键文件，默认 true (default value: True)",
+            "type": "boolean"
+          }
+        }
+      },
+      "strict": false
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "description": "生成单个文件的结构大纲：代码文件列出类型与成员定义（带行号），Markdown 列出标题层级，JSON 列出顶层键，其它文本回退为前若干行预览 + 总行数。用于在不读全文的情况下了解文件结构，之后再用 read_file 精确读取需要的片段。",
+      "name": "FileSystemPlugin-file_outline",
+      "parameters": {
+        "type": "object",
+        "required": [
+          "path"
+        ],
+        "properties": {
+          "path": {
+            "description": "文件路径（相对基础目录）",
+            "type": "string"
+          },
+          "maxItems": {
+            "description": "可选：最多列出多少个条目，默认 200（1-500） (default value: 200)",
+            "type": "integer"
+          }
+        }
+      },
+      "strict": false
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "description": "从二进制文件里提取可打印字符串（内置实现，不需要外部 strings 工具）。encoding=auto 同时识别 ASCII/UTF-8 与 GBK 中文；也可指定 utf8/ascii/gbk/utf16le/utf16be。offset/length 按字节限定扫描窗口（大文件必用：先扫文件头 0..64KB 看格式与资源，再扫别处）。minLength 是字符串最小长度，wordOnly=true（默认）只保留像词/路径/句子的串，把随机字节噪声过滤掉。结果每行是「偏移 + 文本」，可用 offset 直接回到原位置。",
+      "name": "FileSystemPlugin-strings",
+      "parameters": {
+        "type": "object",
+        "required": [
+          "path"
+        ],
+        "properties": {
+          "path": {
+            "description": "文件路径（相对基础目录）",
+            "type": "string"
+          },
+          "offset": {
+            "description": "可选：起始偏移（字节，支持 0x 前缀），默认 0",
+            "type": "string"
+          },
+          "length": {
+            "description": "可选：扫描多少字节，默认读到文件尾（单次最多 32MB）",
+            "type": "string"
+          },
+          "encoding": {
+            "description": "可选：编码 auto（默认，混扫 ASCII/UTF-8/GBK）/ utf8 / ascii / gbk / utf16le / utf16be (default value: auto)",
+            "type": "string"
+          },
+          "minLength": {
+            "description": "可选：字符串最短长度，默认 4（1-64） (default value: 4)",
+            "type": "integer"
+          },
+          "maxResults": {
+            "description": "可选：最多返回多少条，默认 200（1-2000） (default value: 200)",
+            "type": "integer"
+          },
+          "wordOnly": {
+            "description": "可选：true（默认）只保留像词/路径/句子的串；false 返回全部可打印串（噪声多，像 GNU strings） (default value: True)",
+            "type": "boolean"
+          }
+        }
+      },
+      "strict": false
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "description": "在多个文件中批量替换文本。默认 dryRun=true 只预览（列出命中文件与处数、前几处上下文），不会修改任何文件；确认范围正确后再调用并传 dryRun=false 写入。默认按字面量匹配（regex=true 才按正则），保持每个文件的原编码，写入前按审批模式确认，写入后可用 /undo 撤销。日志/临时/锁/备份类文件（.log/.tmp/.lock/.bak 等）默认跳过并在回执里说明；确实要改就用 glob 指定扩展名（如 *.log）或把 path 指向那个文件。",
+      "name": "FileSystemPlugin-replace_in_files",
+      "parameters": {
+        "type": "object",
+        "required": [
+          "find",
+          "replace"
+        ],
+        "properties": {
+          "find": {
+            "description": "要查找的文本；regex=true 时按正则（.NET 语法）",
+            "type": "string"
+          },
+          "replace": {
+            "description": "替换成的文本；regex=true 时可用 $1 等分组引用",
+            "type": "string"
+          },
+          "path": {
+            "description": "可选：搜索起始目录或单个文件（相对基础目录），默认整个基础目录",
+            "type": "string"
+          },
+          "glob": {
+            "description": "可选：只处理匹配该通配符的文件，如 *.cs 或 src/**/*.ts，默认 * (default value: *)",
+            "type": "string"
+          },
+          "caseSensitive": {
+            "description": "可选：是否区分大小写，默认 false (default value: False)",
+            "type": "boolean"
+          },
+          "regex": {
+            "description": "可选：是否把 find 当正则，默认 false（字面量更安全） (default value: False)",
+            "type": "boolean"
+          },
+          "dryRun": {
+            "description": "可选：true（默认）只预览不写盘；确认范围后再传 false (default value: True)",
+            "type": "boolean"
+          },
+          "maxFiles": {
+            "description": "可选：最多处理多少个文件，默认 50（1-500） (default value: 50)",
+            "type": "integer"
+          }
+        }
+      },
+      "strict": false
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "description": "执行本地系统命令（CMD 或 Shell），返回标准输出、错误输出与退出码。要在别的目录执行时传 workdir（相对路径按项目根解析），不要拼 `cd /d X && 命令`。需要长时间运行的服务/监听进程时传 background=true：立即返回 PID，输出写入日志，用 wait_command 等它结束，用 list_commands / read_command_output / stop_command 管理。注意：仅在必要时使用。",
+      "name": "CommandPlugin-run_command",
+      "parameters": {
+        "type": "object",
+        "required": [
+          "command"
+        ],
+        "properties": {
+          "command": {
+            "description": "要执行的命令文本，如：dir 或 node --version 或 git status",
+            "type": "string"
+          },
+          "timeoutMs": {
+            "description": "前台执行超时毫秒数，默认 30000（background=true 时忽略） (default value: 30000)",
+            "type": "integer"
+          },
+          "background": {
+            "description": "是否后台执行（默认 false）：true 时立即返回 PID，输出写入临时目录日志 (default value: False)",
+            "type": "boolean"
+          },
+          "workdir": {
+            "description": "可选：工作目录（绝对路径，或相对项目根）。要在别的目录执行时用它，不要在命令前拼 cd。留空 = 项目根",
+            "type": "string"
+          }
+        }
+      },
+      "strict": false
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "description": "列出所有后台命令（PID、运行状态、退出码、启动时间、命令、日志路径）。",
+      "name": "CommandPlugin-list_commands",
+      "parameters": {
+        "type": "object",
+        "required": [],
+        "properties": {}
+      },
+      "strict": false
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "description": "停止一个后台命令（整个进程树）。pid 来自 run_command(background=true) 的返回或 list_commands。",
+      "name": "CommandPlugin-stop_command",
+      "parameters": {
+        "type": "object",
+        "required": [
+          "pid"
+        ],
+        "properties": {
+          "pid": {
+            "description": "后台命令的 PID",
+            "type": "integer"
+          }
+        }
+      },
+      "strict": false
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "description": "等待后台命令结束并返回退出码与日志尾部（默认最多等 120 秒）。用 run_command(background=true) 启动长任务后调用它；不要用 timeout /t 或 Start-Sleep 之类命令空转等待。",
+      "name": "CommandPlugin-wait_command",
+      "parameters": {
+        "type": "object",
+        "required": [
+          "pid"
+        ],
+        "properties": {
+          "pid": {
+            "description": "后台命令的 PID（来自 run_command(background=true) 的返回或 list_commands）",
+            "type": "integer"
+          },
+          "timeoutMs": {
+            "description": "最长等待毫秒数，默认 120000，最大 180000（到点返回「仍在运行」，需要时再调一次） (default value: 120000)",
+            "type": "integer"
+          },
+          "lines": {
+            "description": "结束时附带日志尾部的行数，默认 40，最大 500 (default value: 40)",
+            "type": "integer"
+          }
+        }
+      },
+      "strict": false
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "description": "读取后台命令日志的尾部（默认 100 行，最多 500 行）。pid 来自 run_command(background=true) 的返回或 list_commands。进程已结束时首行会直接给出退出码，此时无需再轮询。",
+      "name": "CommandPlugin-read_command_output",
+      "parameters": {
+        "type": "object",
+        "required": [
+          "pid"
+        ],
+        "properties": {
+          "pid": {
+            "description": "后台命令的 PID",
+            "type": "integer"
+          },
+          "lines": {
+            "description": "读取最后多少行，默认 100，最大 500 (default value: 100)",
+            "type": "integer"
+          }
+        }
+      },
+      "strict": false
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "description": "编译当前项目（自动识别 .NET / Node / Rust / Go / Flutter）。返回错误与警告数量、前若干条 file:line 定位，完整日志落盘到临时目录。Flutter 项目可用 platform 指定构建平台（默认 apk）。Node 项目默认跑 package.json 的 build 脚本；真正的构建是别的脚本（如 build:prod）时用 script 指定。构建器专有开关（如 --no-tree-shake-icons、--dart-define=X=Y）用 extraArgs 原样追加，不需要改构建脚本。",
+      "name": "BuildPlugin-run_build",
+      "parameters": {
+        "type": "object",
+        "required": [],
+        "properties": {
+          "target": {
+            "description": "可选：目标目录/解决方案/项目文件（相对工作目录），默认自动探测",
+            "type": "string"
+          },
+          "configuration": {
+            "description": "可选：构建配置，默认 Release（.NET 的 -c；cargo 用 Release 加 --release；Flutter 支持 Release/Debug/Profile） (default value: Release)",
+            "type": "string"
+          },
+          "platform": {
+            "description": "可选：Flutter 构建平台（apk/appbundle/web/windows/ios/macos/linux/aar），默认 apk；其它项目忽略",
+            "type": "string"
+          },
+          "script": {
+            "description": "可选：Node 项目要跑的 package.json 脚本名，默认 build（例如 build:prod）；其它项目忽略",
+            "type": "string"
+          },
+          "extraArgs": {
+            "description": "可选：追加给构建命令的开关（空格分隔，每项以 - 开头，如 \"--no-tree-shake-icons\" 或 \"--dart-define=API=prod\"）。只接受开关，不接受位置参数；含 shell 特殊字符会被拒绝。用来传构建器专有选项，不必为此修改 build.gradle / csproj",
+            "type": "string"
+          },
+          "timeoutMs": {
+            "description": "可选：超时毫秒数，默认 300000（5 分钟） (default value: 300000)",
+            "type": "integer"
+          }
+        }
+      },
+      "strict": false
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "description": "运行当前项目的测试（自动识别 dotnet test / npm test / cargo test / go test / pytest / flutter test），返回通过/失败/跳过数量与失败用例清单。可用 filter 只跑匹配的用例。Node 项目默认跑 package.json 的 test 脚本，别的测试脚本（如 test:unit）用 script 指定。",
+      "name": "BuildPlugin-run_tests",
+      "parameters": {
+        "type": "object",
+        "required": [],
+        "properties": {
+          "target": {
+            "description": "可选：目标目录/解决方案/项目文件（相对工作目录），默认自动探测",
+            "type": "string"
+          },
+          "filter": {
+            "description": "可选：只跑匹配的用例（dotnet --filter / pytest -k / go -run / cargo 位置参数 / Flutter --name / Node 以 `-- <filter>` 转发给测试脚本）。Node 项目的 filter 不能含 | & < > ^ % ! ( ) 等 shell 字符",
+            "type": "string"
+          },
+          "configuration": {
+            "description": "可选：构建配置，默认 Release (default value: Release)",
+            "type": "string"
+          },
+          "script": {
+            "description": "可选：Node 项目要跑的 package.json 脚本名，默认 test（例如 test:unit）；其它项目忽略",
+            "type": "string"
+          },
+          "timeoutMs": {
+            "description": "可选：超时毫秒数，默认 600000（10 分钟） (default value: 600000)",
+            "type": "integer"
+          }
+        }
+      },
+      "strict": false
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "description": "对当前项目做静态检查（.NET: dotnet format --verify-no-changes；Node: npm run lint；Python: ruff；Rust: clippy；Go: go vet；Flutter: flutter analyze）。只报告不修改文件。Node 项目默认跑 package.json 的 lint 脚本，别的检查脚本（如 lint:ci）用 script 指定。",
+      "name": "BuildPlugin-run_lint",
+      "parameters": {
+        "type": "object",
+        "required": [],
+        "properties": {
+          "target": {
+            "description": "可选：目标目录/解决方案/项目文件（相对工作目录），默认自动探测",
+            "type": "string"
+          },
+          "script": {
+            "description": "可选：Node 项目要跑的 package.json 脚本名，默认 lint（例如 lint:ci）；其它项目忽略",
+            "type": "string"
+          },
+          "timeoutMs": {
+            "description": "可选：超时毫秒数，默认 600000（10 分钟） (default value: 600000)",
+            "type": "integer"
+          }
+        }
+      },
+      "strict": false
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "description": "查看当前仓库的 Git 状态（分支 + 已暂存/未暂存/未跟踪文件）。开始改动前后想知道「当前有哪些变更」时用它。",
+      "name": "GitPlugin-git_status",
+      "parameters": {
+        "type": "object",
+        "required": [],
+        "properties": {}
+      },
+      "strict": false
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "description": "查看工作区改动（默认未暂存的 diff，staged=true 看已暂存）。可传 path 只看某个文件/目录。只读，不会修改仓库。",
+      "name": "GitPlugin-git_diff",
+      "parameters": {
+        "type": "object",
+        "required": [],
+        "properties": {
+          "path": {
+            "description": "只看某个文件或目录的相对路径（可空）",
+            "type": "string"
+          },
+          "staged": {
+            "description": "true = 查看已暂存（git add 过）的改动 (default value: False)",
+            "type": "boolean"
+          }
+        }
+      },
+      "strict": false
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "description": "查看最近的提交记录（单行：哈希 + 提交说明）。想知道「最近谁改了什么、改动背景」时用它。",
+      "name": "GitPlugin-git_log",
+      "parameters": {
+        "type": "object",
+        "required": [],
+        "properties": {
+          "limit": {
+            "description": "返回条数，1~50，默认 10 (default value: 10)",
+            "type": "integer"
+          }
+        }
+      },
+      "strict": false
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "description": "查看某个提交的详情/改了什么（默认 HEAD）。传入 path 只看该文件的改动。只读。",
+      "name": "GitPlugin-git_show",
+      "parameters": {
+        "type": "object",
+        "required": [],
+        "properties": {
+          "reference": {
+            "description": "提交引用：HEAD、HEAD~1、分支名或提交哈希，默认 HEAD",
+            "type": "string"
+          },
+          "path": {
+            "description": "只看该文件的改动（可空，相对路径）",
+            "type": "string"
+          }
+        }
+      },
+      "strict": false
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "description": "发起 HTTP GET 请求，返回响应内容（文本）。适用于访问远程 API、网页等。读网页正文请优先用 web_fetch。响应默认最多返回 10000 字符，超长用 offset 续读。",
+      "name": "WebPlugin-http_get",
+      "parameters": {
+        "type": "object",
+        "required": [
+          "url"
+        ],
+        "properties": {
+          "url": {
+            "description": "完整请求 URL",
+            "type": "string"
+          },
+          "offset": {
+            "description": "可选：响应正文起始偏移（字符），续读超长响应时填上次提示的 offset，默认 0 (default value: 0)",
+            "type": "integer"
+          },
+          "maxChars": {
+            "description": "可选：本次最多返回多少字符，默认 10000（1000~50000） (default value: 10000)",
+            "type": "integer"
+          }
+        }
+      },
+      "strict": false
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "description": "发起 HTTP POST 请求，请求体为 JSON，返回响应内容（文本）。适用于调用远程接口。响应默认最多返回 10000 字符，超长用 offset 续读。",
+      "name": "WebPlugin-http_post",
+      "parameters": {
+        "type": "object",
+        "required": [
+          "url",
+          "jsonBody"
+        ],
+        "properties": {
+          "url": {
+            "description": "完整请求 URL",
+            "type": "string"
+          },
+          "jsonBody": {
+            "description": "JSON 请求体（字符串）",
+            "type": "string"
+          },
+          "offset": {
+            "description": "可选：响应正文起始偏移（字符），续读超长响应时填上次提示的 offset，默认 0 (default value: 0)",
+            "type": "integer"
+          },
+          "maxChars": {
+            "description": "可选：本次最多返回多少字符，默认 10000（1000~50000） (default value: 10000)",
+            "type": "integer"
+          }
+        }
+      },
+      "strict": false
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "description": "抓取网页/文档并转成可读正文：去掉 script/style 等噪声标签、解码 HTML 实体、压缩空行，返回最终 URL、状态码、内容类型、标题与正文。正文过长时用 offset 续读（每次默认最多 8000 字符）。JSON/纯文本接口原样返回。",
+      "name": "WebPlugin-web_fetch",
+      "parameters": {
+        "type": "object",
+        "required": [
+          "url"
+        ],
+        "properties": {
+          "url": {
+            "description": "完整 URL（http/https）",
+            "type": "string"
+          },
+          "offset": {
+            "description": "可选：正文起始偏移（字符），续读长文时填上次的「继续请用 offset=N」，默认 0 (default value: 0)",
+            "type": "integer"
+          },
+          "maxChars": {
+            "description": "可选：本次最多返回多少字符，默认 8000（1000~50000） (default value: 8000)",
+            "type": "integer"
+          },
+          "raw": {
+            "description": "可选：true 时不做 HTML 转文本，原样返回响应体（JSON/XML 接口用） (default value: False)",
+            "type": "boolean"
+          }
+        }
+      },
+      "strict": false
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "description": "联网搜索网页（需要已配置 WebSearchEndpoint，SearXNG 兼容 JSON 端点）。返回若干条「标题 / URL / 摘要」，挑选后再用 web_fetch 精读。",
+      "name": "WebPlugin-web_search",
+      "parameters": {
+        "type": "object",
+        "required": [
+          "query"
+        ],
+        "properties": {
+          "query": {
+            "description": "搜索关键词",
+            "type": "string"
+          },
+          "maxResults": {
+            "description": "可选：返回条数，默认 5（1~20） (default value: 5)",
+            "type": "integer"
+          },
+          "language": {
+            "description": "可选：语言代码，如 zh-CN / en（端点支持时生效）",
+            "type": "string"
+          }
+        }
+      },
+      "strict": false
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "description": "需求不确定时向用户确认意图（会打断当前操作）：把你的几种理解列成编号选项让用户选择，并返回用户的选择。要读/要改的目标路径不唯一（成品的保存路径不算，它有默认值）、关键参数缺失、存在多种冲突解读、即将执行不可逆/高代价操作而范围不确定、或需求里出现「自动 / 定时 / 超时 / 超期 / 一段时间后 / 过期」这类时间驱动语义却没说清由谁触发（这直接决定要不要做定时任务/后台服务，猜错会交付一个永远不生效的功能）时，必须先调用它确认，不要靠猜继续执行。",
+      "name": "ClarifyPlugin-clarify",
+      "parameters": {
+        "type": "object",
+        "required": [
+          "question",
+          "options"
+        ],
+        "properties": {
+          "question": {
+            "description": "你对用户意图的理解（一句话，会展示给用户确认）",
+            "type": "string"
+          },
+          "options": {
+            "description": "候选理解选项（3~6 个，用户从这些里选；第一个为最可能）。每项可写纯字符串，也可写成 {title, description, preview} 对象：title 是标题，description 是补充说明，preview 是排版示意（见工具说明）",
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "Title": {
+                  "description": "选项标题：一句话说清选它会得到什么（必填）",
+                  "type": "string"
+                },
+                "Description": {
+                  "description": "选项的补充说明：条件 / 代价 / 后果，一两句话即可；不填则只占一行",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "Preview": {
+                  "description": "排版示意：用等宽 ASCII 字符画出选了这个会长什么样（多行用 \\n 分隔，画框用 +-|，≤16 行、每行 ≤40 列，不要用全角字符和制表符）；只在页面/列表/文档/目录等排版类选择时填写，非排版类留空",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              }
+            }
+          },
+          "supersedes": {
+            "description": "可选：本次结论**推翻**了此前哪几条已拍板结论（写被取代那条问题的原文）。用户明确改主意、说「之前那个决定不算了」「改成……」时填；没推翻任何东西就留空。程序会把旧结论标成已作废，不再作为有效约束注入，避免两条互相矛盾的结论并存。",
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "strict": false
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "description": "一次向用户提出多道选择题（逐题作答，每题可独立单选/多选），返回用户对每一题的选择。当同一次确认里有好几个互相独立的点需要用户定夺（例如：目标范围、是否多选、要不要一并处理）时用它，而不是连续多次调用 clarify。有题目被取消或选了「沟通讨论」时会说明是第几题，此时必须停止当前操作、回到对话。",
+      "name": "ClarifyPlugin-ask_questions",
+      "parameters": {
+        "type": "object",
+        "required": [
+          "questions"
+        ],
+        "properties": {
+          "questions": {
+            "description": "要问的题目列表（1~5 道），按顺序逐个作答",
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "Prompt": {
+                  "description": "题目文本：一句话说清你要用户定夺的是什么（会连同「问题 i/n」一起展示）",
+                  "type": "string"
+                },
+                "Options": {
+                  "description": "候选答案（2~6 个，写成用户能直接看懂并确认的完整说法；不要在选项里写「其它」）。每项可写纯字符串，也可写成 {title, description, preview} 对象；排版类选择（页面结构/列表布局/文档格式/目录组织）给每个候选填 preview：等宽 ASCII 框图，≤16 行、每行 ≤40 列",
+                  "type": [
+                    "array",
+                    "null"
+                  ],
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "Title": {
+                        "description": "选项标题：一句话说清选它会得到什么（必填）",
+                        "type": "string"
+                      },
+                      "Description": {
+                        "description": "选项的补充说明：条件 / 代价 / 后果，一两句话即可；不填则只占一行",
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "Preview": {
+                        "description": "排版示意：用等宽 ASCII 字符画出选了这个会长什么样（多行用 \\n 分隔，画框用 +-|，≤16 行、每行 ≤40 列，不要用全角字符和制表符）；只在页面/列表/文档/目录等排版类选择时填写，非排版类留空",
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      }
+                    }
+                  }
+                },
+                "MultiSelect": {
+                  "description": "该题是否多选：true 时空格勾选多项、回车提交；false 时选一项直接提交",
+                  "type": "boolean"
+                },
+                "DefaultIndex": {
+                  "description": "默认高亮第几个候选（0 基，即第一个；留 0 即可）",
+                  "type": "integer"
+                },
+                "AddDiscuss": {
+                  "description": "该题末尾是否追加「沟通讨论」选项：用户选它表示你的理解有误、需要先对话澄清",
+                  "type": "boolean"
+                },
+                "AddCustom": {
+                  "description": "该题末尾是否追加「输入自定义回答」选项（用户可直接敲一句自己的答案）；多选题默认开启",
+                  "type": "boolean"
+                },
+                "Supersedes": {
+                  "description": "可选：本题的结论推翻了哪几条此前已拍板结论（写被取代那条问题的原文）。用户改主意时填，没推翻就留空；程序会把旧结论标成已作废，避免两条矛盾结论并存",
+                  "type": [
+                    "array",
+                    "null"
+                  ],
+                  "items": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "strict": false
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "description": "动手执行前调用一次：把你的意图整理展示给用户（理解到的任务目标 / 可复用的现成资源 / 业务规则 / 执行者 / 执行计划），展示完**立即继续执行**，不等用户确认。executor 必填：按「规则 → 状态 → 迁移 → 执行者」判断这一版由谁执行，选 None / QueryTime / UserAction / External / NewBackground（含义见参数说明）；**只有 NewBackground 会弹出阻塞确认**，其余展示完直接继续。别为了躲开确认而乱填：填 None 但计划里写着「每天自动…」会被回执点出来，填 NewBackground 又不需要新建执行者则是无谓打断用户。同一任务不要重复调用——已经展示过就不要为同一件事再展示一次，计划需要修订时把修订写在正文里。只有用户明确换了任务（重新定义了目标、要求推倒重来）时才再次调用并传 replaceGoal=true，程序会把会话总目标换成这次的 understanding；把大任务拆成子步骤、细化计划不算换目标，不要传。",
+      "name": "IntentionPlugin-show_intent",
+      "parameters": {
+        "type": "object",
+        "required": [
+          "understanding",
+          "plan",
+          "executor"
+        ],
+        "properties": {
+          "understanding": {
+            "description": "你理解到的用户请求（一句话任务目标）",
+            "type": "string"
+          },
+          "plan": {
+            "description": "你的执行计划（做什么、大致几步）",
+            "type": "string"
+          },
+          "executor": {
+            "description": "必填的执行者闭集声明。None=不涉及业务状态变化与时间驱动规则（纯分析/纯文档/纯前端展示）；QueryTime=只在查询时计算、不落库；UserAction=用户保存或手动触发接口写入；External=执行者在别的项目/系统，本项目只提供被调用的接口；NewBackground=本项目要新建定时任务/后台服务/定时器（会阻塞确认，用户同意后才继续）。",
+            "type": "string",
+            "enum": [
+              "None",
+              "QueryTime",
+              "UserAction",
+              "External",
+              "NewBackground"
+            ]
+          },
+          "reuse": {
+            "description": "可复用的现成资源（源文件已有模板/结构/接口返回值、已有工具/技能/知识库方法；没有则填空）",
+            "type": "string"
+          },
+          "rules": {
+            "description": "本次任务涉及的业务规则与状态变化，每条写明：改哪个状态字段 / 什么时候改（用户操作·定时任务·查询时计算）/ 由哪个类或方法写入。纯查询时计算的规则必须显式写「仅查询时计算、不落库」。不涉及业务逻辑则填空。",
+            "type": "string"
+          },
+          "replaceGoal": {
+            "description": "是否用这次的 understanding 替换会话总目标（默认 false）。只有用户明确换了任务（重新定义了目标、要求推倒重来），旧总目标已经作废时才传 true；把大任务拆成子步骤、推进下一版计划都不算换目标，不要传。 (default value: False)",
+            "type": "boolean"
+          }
+        }
+      },
+      "strict": false
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "description": "声明本轮任务交付的文件清单。任务完成、生成了文件后调用，让用户一眼看到交付了什么。files 可省略：省略时自动使用本轮改动的文件（系统已知，不必重复抄路径）。显式传入时为 JSON 数组，元素形如 {\"path\":\"相对或绝对路径\",\"description\":\"这是什么文件\"}；也可传纯字符串数组（只列路径）。路径必须真实存在（相对路径按项目根解析），最多 8 个；本工具只声明、不复制文件内容。",
+      "name": "PresentPlugin-present",
+      "parameters": {
+        "type": "object",
+        "required": [],
+        "properties": {
+          "files": {
+            "description": "交付文件清单：JSON 数组，元素 {path, description} 或纯路径字符串；省略则自动取本轮改动的文件",
+            "type": "string"
+          }
+        }
+      },
+      "strict": false
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "description": "维护任务清单（整表覆盖）。多步骤任务（≥3 步）先列出计划，执行中把当前项标 in_progress、做完标 completed。todos 参数：JSON 数组，元素形如 {\"content\":\"步骤说明\",\"status\":\"pending|in_progress|completed\"}；也接受每行一条的简写 `- [ ] 未开始` / `- [>] 进行中` / `- [v] 已完成`（`[~]` / `[x]` 同样认；前面的 `- ` 可省略）。每次传完整清单。",
+      "name": "TodoPlugin-todo_write",
+      "parameters": {
+        "type": "object",
+        "required": [
+          "todos"
+        ],
+        "properties": {
+          "todos": {
+            "description": "完整任务清单：JSON 数组（推荐）或每行一条的简写文本；每次传全量，覆盖旧清单",
+            "type": "string"
+          }
+        }
+      },
+      "strict": false
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "description": "修改任务清单中**某一项**的状态，不必重传整表。target 传 1 起序号（如 \"2\"），或该项内容里能唯一定位的片段（如 \"编译\"，不区分大小写）；status 传 pending / in_progress / completed（也认 未开始 / 进行中 / 已完成）。把某项标为 in_progress 时，原先标着 in_progress 的另一项会自动回退为 pending（同时最多一项进行中）。清单为空、要增删条目或调整顺序时用 todo_write。",
+      "name": "TodoPlugin-todo_mark",
+      "parameters": {
+        "type": "object",
+        "required": [
+          "target",
+          "status"
+        ],
+        "properties": {
+          "target": {
+            "description": "要改的那一项：1 起序号（如 \"2\"），或内容里足以唯一定位的片段（如 \"编译\"）",
+            "type": "string"
+          },
+          "status": {
+            "description": "新状态：pending / in_progress / completed（也认 未开始 / 进行中 / 已完成）",
+            "type": "string"
+          }
+        }
+      },
+      "strict": false
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "description": "读取当前任务清单（含每项状态）。开始新一段工作或不确定进度时先读一次，避免重复做已完成的事。",
+      "name": "TodoPlugin-todo_read",
+      "parameters": {
+        "type": "object",
+        "required": [],
+        "properties": {}
+      },
+      "strict": false
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "description": "读取当前跨轮目标（objective / phase / roundsStarted / maxGoalRounds / blockedReason）。没有目标时返回 goal:null。目标内容系统提示已经在每轮注入；更新目标时 goalId / revision 也可省略，所以一般不必为了更新而先读一次。",
+      "name": "GoalPlugin-get_goal",
+      "parameters": {
+        "type": "object",
+        "required": [],
+        "properties": {}
+      },
+      "strict": false
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "description": "创建跨轮目标（每会话至多一个）。objective 写清完整、可验收的目标；maxGoalRounds 省略（0）用配置默认。创建后是否自动续行取决于配置；未启用时由用户 /goal resume 开启。已存在目标时先 get_goal 查看，完成或清除后才能新建。",
+      "name": "GoalPlugin-create_goal",
+      "parameters": {
+        "type": "object",
+        "required": [
+          "objective"
+        ],
+        "properties": {
+          "objective": {
+            "description": "完整、可验收的目标描述",
+            "type": "string"
+          },
+          "maxGoalRounds": {
+            "description": "自动续行最大轮数（1~256）；0 表示用配置默认 (default value: 0)",
+            "type": "integer"
+          }
+        }
+      },
+      "strict": false
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "description": "更新跨轮目标。goalId / revision 可省略——省略时按当前目标与当前版本执行（系统已经知道，不必为了抄版本号先调 get_goal）；显式传入时按 CAS 校验，revision 过期会拒绝并返回当前值。action 取值：edit（改 objective/maxGoalRounds）、pause、resume、complete、block（需 blockedReason）、clear。自主续行轮次中只允许 complete/block，其余操作会失败——这是防止模型自行改目标/重启已暂停目标。",
+      "name": "GoalPlugin-update_goal",
+      "parameters": {
+        "type": "object",
+        "required": [
+          "action"
+        ],
+        "properties": {
+          "action": {
+            "description": "操作：edit / pause / resume / complete / block / clear",
+            "type": "string"
+          },
+          "goalId": {
+            "description": "目标 ID；省略则用当前目标",
+            "type": "string"
+          },
+          "revision": {
+            "description": "版本号；省略或 0 则用当前版本（显式传入时按 CAS 校验） (default value: 0)",
+            "type": "integer"
+          },
+          "objective": {
+            "description": "edit 时的新目标描述（其它操作忽略）",
+            "type": "string"
+          },
+          "maxGoalRounds": {
+            "description": "edit 时的新最大轮数（1~256；0 表示保持不变） (default value: 0)",
+            "type": "integer"
+          },
+          "blockedReason": {
+            "description": "block 时的阻塞原因，JSON {\"code\":\"...\",\"message\":\"...\"} 或纯文本",
+            "type": "string"
+          }
+        }
+      },
+      "strict": false
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "description": "列出 MCP 服务器暴露的资源（resources）与资源模板。server 留空则列出所有已连接服务器。返回名称、URI、MIME 类型；读取内容用 mcp_read_resource。",
+      "name": "McpResourcesPlugin-mcp_list_resources",
+      "parameters": {
+        "type": "object",
+        "required": [],
+        "properties": {
+          "server": {
+            "description": "MCP 服务器名（留空 = 所有已连接服务器）",
+            "type": "string"
+          }
+        }
+      },
+      "strict": false
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "description": "读取 MCP 服务器资源内容。uri 来自 mcp_list_resources（资源模板需先替换占位符）。返回文本内容；二进制资源返回说明。",
+      "name": "McpResourcesPlugin-mcp_read_resource",
+      "parameters": {
+        "type": "object",
+        "required": [
+          "server",
+          "uri"
+        ],
+        "properties": {
+          "server": {
+            "description": "MCP 服务器名",
+            "type": "string"
+          },
+          "uri": {
+            "description": "资源 URI，如 file:///docs/a.md",
+            "type": "string"
+          }
+        }
+      },
+      "strict": false
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "description": "列出 MCP 服务器预置的提示模板（prompts）及其参数。server 留空则列出所有已连接服务器。用 mcp_get_prompt 取模板内容。",
+      "name": "McpResourcesPlugin-mcp_list_prompts",
+      "parameters": {
+        "type": "object",
+        "required": [],
+        "properties": {
+          "server": {
+            "description": "MCP 服务器名（留空 = 所有已连接服务器）",
+            "type": "string"
+          }
+        }
+      },
+      "strict": false
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "description": "获取 MCP 服务器提示模板展开后的消息内容。name 来自 mcp_list_prompts；argumentsJson 是参数对象（JSON 字符串，如 {\"path\":\"a.md\"}），无参数留空。",
+      "name": "McpResourcesPlugin-mcp_get_prompt",
+      "parameters": {
+        "type": "object",
+        "required": [
+          "server",
+          "name"
+        ],
+        "properties": {
+          "server": {
+            "description": "MCP 服务器名",
+            "type": "string"
+          },
+          "name": {
+            "description": "提示模板名",
+            "type": "string"
+          },
+          "argumentsJson": {
+            "description": "参数 JSON 对象字符串（可留空）",
+            "type": "string"
+          }
+        }
+      },
+      "strict": false
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "description": "读取一个已保存会话的历史记录（按会话 ID）。返回带不可信内容警告的会话文本；未找到时列出可用会话 ID。用户消息里的 @session:<id> 会自动注入，不必重复读取。",
+      "name": "SessionPlugin-read_session",
+      "parameters": {
+        "type": "object",
+        "required": [
+          "sessionId"
+        ],
+        "properties": {
+          "sessionId": {
+            "description": "会话 ID（/sessions 列表里的文件名，如 20261009-092727）",
+            "type": "string"
+          },
+          "maxChars": {
+            "description": "最多返回的字符数（默认 8000，夹取 500~50000） (default value: 8000)",
+            "type": "integer"
+          }
+        }
+      },
+      "strict": false
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "description": "委派一个独立子任务给子代理执行并返回其最终结论。子代理有独立上下文，不会污染当前对话，适合需要多步独立研究或分析的任务。注意：子代理看不到你与用户的对话，任务描述必须自包含（目标 + 输入文件路径 + 约束 + 期望输出格式 + 验收标准）。若系统提示里列出了「可用子代理」，可用 agent 参数指定专用子代理。",
+      "name": "SubagentPlugin-invoke_subagent",
+      "parameters": {
+        "type": "object",
+        "required": [
+          "task"
+        ],
+        "properties": {
+          "task": {
+            "description": "委派给子代理的任务描述（用中文，必须自包含：目标、相关文件路径、约束、期望输出格式、验收标准）",
+            "type": "string"
+          },
+          "agent": {
+            "description": "可选：已定义的子代理名（见系统提示的「可用子代理」）。不传则用通用子代理",
+            "type": "string"
+          },
+          "systemPrompt": {
+            "description": "子代理的附加系统提示（如何工作）；指定 agent 时追加在该代理的系统提示之后",
+            "type": "string"
+          },
+          "maxSteps": {
+            "description": "最大工具调用步数上限（1~50；传 0 或不传则用配置的默认值） (default value: 0)",
+            "type": "integer"
+          }
+        }
+      },
+      "strict": false
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "description": "并行委派多个独立子任务给子代理执行，全部结束后按输入顺序返回各自结论。tasksJson 是 JSON 字符串数组，如 [\"任务A\",\"任务B\"]，每个元素必须自包含。只用于彼此互不依赖、可以同时进行的调研/分析；有先后依赖的步骤请改用 invoke_subagent 逐个执行。若系统提示里列出了「可用子代理」，可用 agent 参数指定专用子代理。",
+      "name": "SubagentPlugin-invoke_subagents",
+      "parameters": {
+        "type": "object",
+        "required": [
+          "tasksJson"
+        ],
+        "properties": {
+          "tasksJson": {
+            "description": "JSON 字符串数组，每个元素是一个自包含的子任务描述（目标 + 输入文件路径 + 约束 + 期望输出格式 + 验收标准）",
+            "type": "string"
+          },
+          "agent": {
+            "description": "可选：所有子代理共用的已定义子代理名（见系统提示的「可用子代理」）",
+            "type": "string"
+          },
+          "systemPrompt": {
+            "description": "所有子代理共用的附加系统提示（如何工作）；指定 agent 时追加在该代理的系统提示之后",
+            "type": "string"
+          },
+          "maxSteps": {
+            "description": "每个子代理的最大工具调用步数上限（1~50；传 0 或不传则用配置的默认值） (default value: 0)",
+            "type": "integer"
+          }
+        }
+      },
+      "strict": false
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "description": "执行一个 JSON 定义的工作流（DAG）。每个节点在隔离子代理里执行，按 dependsOn 依赖顺序推进、互不依赖的节点并行。节点 task 可用 {{节点id}} 引用上游输出。执行前建议先用 validate_workflow 校验定义。返回 JSON：{name, runId, status, durationMs, nodeCount, nodes:[{id,status,steps,durationMs,output,outputLength,outputTruncated,error}], error}。",
+      "name": "WorkflowPlugin-run_workflow",
+      "parameters": {
+        "type": "object",
+        "required": [
+          "definitionJson"
+        ],
+        "properties": {
+          "definitionJson": {
+            "description": "工作流定义 JSON：{name, description?, maxParallel?, nodes:[{id, task, dependsOn?, agent?, maxSteps?, phase?}]}",
+            "type": "string"
+          },
+          "maxParallel": {
+            "description": "并发节点上限（1~16；传 0 或不传则用定义里的 maxParallel 或配置默认） (default value: 0)",
+            "type": "integer"
+          }
+        }
+      },
+      "strict": false
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "description": "校验工作流定义 JSON 是否合法（只校验，不执行）。返回 JSON：{valid, name, nodeCount, maxParallel, order, levels, errors}。",
+      "name": "WorkflowPlugin-validate_workflow",
+      "parameters": {
+        "type": "object",
+        "required": [
+          "definitionJson"
+        ],
+        "properties": {
+          "definitionJson": {
+            "description": "工作流定义 JSON：{name, description?, maxParallel?, nodes:[{id, task, dependsOn?, agent?, maxSteps?, phase?}]}",
+            "type": "string"
+          }
+        }
+      },
+      "strict": false
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "description": "列出当前所有 MCP 服务器（服务器名 + 传输方式 + 端点/命令）。含运行时添加的（mcp.json）与 appsettings 配置的。",
+      "name": "McpRegistryPlugin-mcp_list",
+      "parameters": {
+        "type": "object",
+        "required": [],
+        "properties": {
+          "name": {
+            "description": "可选的服务器名：只返回该服务器详情（留空列出全部）",
+            "type": "string"
+          }
+        }
+      },
+      "strict": false
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "description": "添加/覆盖一台 MCP 服务器并持久化（写入 mcp.json，重启合并生效）。transport 为 http 或 stdio：http 需 endpoint（可选 headersJson、timeoutSeconds）；stdio 需 command（可选 arguments）。同名覆盖。",
+      "name": "McpRegistryPlugin-mcp_add",
+      "parameters": {
+        "type": "object",
+        "required": [
+          "name",
+          "transport"
+        ],
+        "properties": {
+          "name": {
+            "description": "服务器名（唯一，小写字母/数字/连字符/下划线）",
+            "type": "string"
+          },
+          "transport": {
+            "description": "传输方式：http 或 stdio",
+            "type": "string"
+          },
+          "endpoint": {
+            "description": "HTTP 端点地址（transport=http 时必填）",
+            "type": "string"
+          },
+          "command": {
+            "description": "stdio 启动命令（transport=stdio 时必填）",
+            "type": "string"
+          },
+          "arguments": {
+            "description": "stdio 参数（用空格分隔的字符串，可选）",
+            "type": "string"
+          },
+          "headersJson": {
+            "description": "额外请求头 JSON（可选，如 {\"Authorization\":\"Bearer x\"}）",
+            "type": "string"
+          },
+          "timeoutSeconds": {
+            "description": "连接超时秒数，默认 30 (default value: 30)",
+            "type": "number"
+          }
+        }
+      },
+      "strict": false
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "description": "从 mcp.json 移除一台运行时添加的 MCP 服务器（不删除 appsettings 配置的静态服务器）。",
+      "name": "McpRegistryPlugin-mcp_remove",
+      "parameters": {
+        "type": "object",
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "name": {
+            "description": "要移除的服务器名",
+            "type": "string"
+          }
+        }
+      },
+      "strict": false
+    }
+  }
+]

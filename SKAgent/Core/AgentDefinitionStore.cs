@@ -21,10 +21,11 @@ namespace SKAgent.Core;
 /// 正文即该子代理的系统提示；`tools` 为空表示沿用子代理默认工具集，
 /// `model` 为空表示跟随主会话当前模型。纯逻辑 + 文件读取，供 E2ETest 直接验证。
 /// </summary>
-public static class AgentDefinitionStore
+public static partial class AgentDefinitionStore
 {
     /// <summary>代理名允许的字符（字母/数字/下划线/连字符/中文），与命令名规则保持一致。</summary>
-    private static readonly Regex NamePattern = new(@"^[\p{L}\p{N}_\-]{1,40}$", RegexOptions.Compiled);
+    [GeneratedRegex(@"^[\p{L}\p{N}_\-]{1,40}$")]
+    private static partial Regex NamePattern { get; }
 
     /// <summary>单个系统提示正文上限（防止一个 md 把子代理上下文撑爆）。</summary>
     public const int MaxPromptChars = 8_000;
@@ -100,7 +101,7 @@ public static class AgentDefinitionStore
 
         return new AgentDefinition(
             Name: name,
-            Description: GetField(front, "description")?.Trim() ?? "",
+            Description: CustomCommandStore.ReadTextField(front, "description")?.Trim() ?? "",
             Tools: ParseTools(front),
             Model: GetField(front, "model")?.Trim() ?? "",
             SystemPrompt: body,
@@ -230,9 +231,10 @@ public static class AgentDefinitionStore
         return string.Join("\n", definitions.Select(d =>
         {
             var desc = d.Description.Length > 0 ? d.Description : "（无描述）";
-            var tools = d.Tools.Count > 0 ? $"；工具: {string.Join(", ", d.Tools)}" : "";
-            var model = d.Model.Length > 0 ? $"；模型: {d.Model}" : "";
-            return $"- {d.Name}: {desc}{tools}{model}";
+            // 冒号统一全角：中文标签与 ASCII 标签混排时，半角冒号后紧跟中文会显得挤在一起。
+            var tools = d.Tools.Count > 0 ? $"；工具：{string.Join(", ", d.Tools)}" : "";
+            var model = d.Model.Length > 0 ? $"；模型：{d.Model}" : "";
+            return $"- {d.Name}：{desc}{tools}{model}";
         }));
     }
 }

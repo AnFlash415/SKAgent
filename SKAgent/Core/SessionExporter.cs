@@ -51,9 +51,15 @@ public static class SessionExporter
                 entries.Add(new Entry(
                     Timestamp: ReadTime(root),
                     Role: role,
-                    Content: ReadString(root, "content"),
+                    // role="decision" 行用 question/answer 两个字段（没有 content/result）：
+                    // 统一映射到 Content/Result，导出与复盘都按同一套字段渲染。
+                    Content: ReadString(root, "content") is { Length: > 0 } content
+                        ? content
+                        : ReadString(root, "question"),
                     Args: ReadRaw(root, "arguments"),
-                    Result: ReadString(root, "result"),
+                    Result: ReadString(root, "result") is { Length: > 0 } result
+                        ? result
+                        : ReadString(root, "answer"),
                     Plugin: ReadString(root, "plugin"),
                     Function: ReadString(root, "function"),
                     Summary: ReadString(root, "summary"),
@@ -107,6 +113,13 @@ public static class SessionExporter
                 case "meta":
                     sb.AppendLine($"\n## 会话摘要{time}\n");
                     sb.AppendLine(entry.Summary);
+                    break;
+
+                case "decision":
+                    // 用户拍板的答案由程序记录，是复核「这条规则为什么这么做」的第一手依据
+                    sb.AppendLine($"\n## 决策记录{time}\n");
+                    sb.AppendLine($"- 问：{entry.Content}");
+                    sb.AppendLine($"- 答：{entry.Result}");
                     break;
 
                 case "todo":
@@ -175,8 +188,8 @@ public static class SessionExporter
                 if (string.IsNullOrWhiteSpace(content)) continue;
                 var mark = ReadString(el, "status") switch
                 {
-                    "completed" => "[x]",
-                    "in_progress" => "[~]",
+                    "completed" => "[v]",
+                    "in_progress" => "[>]",
                     _ => "[ ]",
                 };
                 sb.AppendLine($"- {mark} {++index}. {content}");

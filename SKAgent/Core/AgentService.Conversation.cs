@@ -1,9 +1,7 @@
 using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
-using Microsoft.SemanticKernel;
-using Microsoft.SemanticKernel.ChatCompletion;
-using Microsoft.SemanticKernel.Connectors.OpenAI;
+using SKAgent.Llm;
 using SKAgent.Plugins;
 
 namespace SKAgent.Core;
@@ -36,10 +34,26 @@ public sealed partial class AgentService
     private readonly Dictionary<FunctionCallContent, string> _toolNameErrors =
         new(ReferenceEqualityComparer.Instance);
 
+    /// <summary>计划 / 清单 / 已拍板结论提醒的任务级闩锁（跨轮延续，见 <see cref="TaskNudgeState"/>）。</summary>
+    private TaskNudgeState _taskNudgeState;
+
+    /// <summary>本轮执行中用户是否问过进度（轮首清零；见 <see cref="StatusQueryNudge"/>）。</summary>
+    private bool _statusQueryThisTurn;
+
+    /// <summary>
+    /// 标记失败调用。并行批次（<see cref="ExecuteParallelBatchAsync"/>）会在多个线程池线程上同时调到这里，
+    /// <see cref="HashSet{T}"/> 不是线程安全的——并发 Add 可能丢条目甚至破坏内部结构，读写一律加锁。
+    /// </summary>
     private void MarkToolError(FunctionCallContent call)
     {
-        if (!string.IsNullOrEmpty(call.Id))
-            _toolErrors.Add(call.Id!);
+        if (string.IsNullOrEmpty(call.Id)) return;
+        lock (_toolErrors) _toolErrors.Add(call.Id!);
+    }
+
+    /// <summary>取走某次调用的失败标记（有则返回 true）。</summary>
+    private bool TakeToolError(string id)
+    {
+        lock (_toolErrors) return _toolErrors.Remove(id);
     }
 
     /// <summary>
@@ -96,6 +110,46 @@ public sealed partial class AgentService
         return count;
     }
 
+    /// <summary>
+    /// 把 <c>view_image</c> 读出的图片作为一条**注入的多模态消息**追加到历史（会话文件只记路径）。
+    ///
+    /// 为什么不塞进 tool 结果：<see cref="OpenAiWire.WriteToolResults"/> 只写字符串，
+    /// 图片只能走 user 消息的 <c>image_url</c> 片段——与用户贴图完全同一条通路，
+    /// 上下文估算（<see cref="ContextEstimator.ImageTokenEstimate"/>）、压缩投影、续聊复盘都自动跟上。
+    /// 编辑成注入消息而不是 user：它不是用户说的话，压缩摘要不应把它当成「最新指令」。
+    ///
+    /// 会话文件只写占位文本（与用户贴图一致，图片字节不入库）：续聊后这条消息还原为纯文本，
+    /// 模型看到的是「用过这些图」而不是重看到图——需要时再调一次 view_image 即可。
+    /// </summary>
+    private void DeliverPendingImages(int turn)
+    {
+        var images = ImagePlugin.TakePending();
+        if (images.Count == 0) return;
+
+        var message = BuildImageDeliveryMessage(images);
+        var text = FirstText(message);
+        _history.Add(message);
+        _sessions.AppendNotification(text);
+        Events.Publish(new UserMessageEvent(turn, text, Injected: true));
+        DebugLog.Write(DebugLog.Category.Session,
+            $"轮 {turn} 注入 view_image 图片 {images.Count} 张：{string.Join("、", images.Select(i => i.FileName))}");
+    }
+
+    /// <summary>
+    /// 构造「图片送达」消息（纯函数，E2E 直接验证）：文本回执 + 每张图一个 <see cref="ImageContent"/>。
+    /// 文本里点名「不要写 OCR 脚本」——20261204-151645 的 29 个临时脚本就是因为模型以为看不到画面。
+    /// </summary>
+    internal static ChatMessageContent BuildImageDeliveryMessage(IReadOnlyList<ImageAttachment> images)
+    {
+        var names = string.Join("、", images.Select(i => i.FileName));
+        var text = $"[图片] 已通过 view_image 载入 {images.Count} 张：{names}。图片内容紧随本条消息，"
+                 + "直接根据画面内容回答/整理；不要写 OCR、ASCII 网格或图像处理脚本去「间接看图」。";
+        var message = InjectedUserMessage(text);
+        foreach (var image in images)
+            message.Items.Add(image.ToImageContent());
+        return message;
+    }
+
     /// <summary>轮末把没来得及注入的通知交给空闲出口，避免它们滞留在队列里等下一轮用户输入。</summary>
     private void FlushPendingJobNotifications()
     {
@@ -134,9 +188,31 @@ public sealed partial class AgentService
                 if (!string.IsNullOrWhiteSpace(gate.Message))
                     PublishNotice(AgentNoticeLevel.Info, $"~ 钩子 userPromptSubmit: {gate.Message}");
             }
-            _history.Add(new ChatMessageContent(AuthorRole.User, text));
+            // 与轮首输入同一条预处理管线（图片附件 / @session / @文件）：
+            // 执行中发来的图片路径若只当文本注入，模型就拿不到图片——实测会话 20261202-134147
+            // 里它只好写 ASCII 网格 / OCR 去「间接看图」，54 次调用、整轮 92 步。
+            var enriched = InputEnrichment.Prepare(text, WorkingRoot, LoadSessionForReference);
+            foreach (var notice in enriched.Notices)
+                PublishNotice(notice.Level == InputNoticeLevel.Warning
+                    ? AgentNoticeLevel.Warning
+                    : AgentNoticeLevel.Info, notice.Text);
+            text = enriched.Text;
+            var userMessage = new ChatMessageContent(AuthorRole.User, text);
+            // 图片项排在文本之后，同属一条消息（与轮首 SendAsync 的多模态构造一致）
+            foreach (var image in enriched.Images)
+                userMessage.Items.Add(image.ToImageContent());
+            _history.Add(userMessage);
             _sessions.AppendUser(text);
             Events.Publish(new UserMessageEvent(turn, text, Injected: false));
+            Intentions?.OnUserMessage();
+            // 执行中的进度询问（「做到哪了」）不是新任务：标注一句「答完继续」，
+            // 轮末若清单还没做完再自动续一次（见 StatusQueryNudge）。
+            if (StatusQueryNudge.LooksLikeStatusQuery(text) && StatusQueryNudge.HasUnfinished(Todos?.Items))
+            {
+                _statusQueryThisTurn = true;
+                if (NudgeGate.Fire("status_query", true))
+                    _history.Add(ReminderMessage(StatusQueryNudge.Annotation()));
+            }
             // 排队消息此刻才回显到对话流：出现位置就是模型看到它的时机（Claude Code 同款）。
             TerminalUi.QueuedDelivered(text);
             count++;
@@ -166,20 +242,24 @@ public sealed partial class AgentService
         }
         GoalDriver.EnterRound();
         if (Goals.Current is { } goal)
-            Console.WriteLine($"  [目标] 自动续行第 {goal.RoundsStarted}/{goal.MaxGoalRounds} 轮：{Truncate(goal.Objective, 60)}");
+            Console.WriteLine(CommandOutput.Hint($"[目标] 自动续行第 {goal.RoundsStarted}/{goal.MaxGoalRounds} 轮：{Truncate(goal.Objective, 60)}"));
         return true;
     }
 
     /// <summary>
-    /// 一轮 goal 自动续行正常结束：按本轮是否产生实际动作（至少一次工具调用）记录进展；
-    /// 连续 <see cref="GoalDriver.NoProgressLimit"/> 轮空转时自动阻塞目标并解除 armed。
+    /// 一轮 goal 自动续行正常结束：按本轮是否产生**实际进展**记录；连续
+    /// <see cref="GoalDriver.NoProgressLimit"/> 轮空转时自动阻塞目标并解除 armed。
+    ///
+    /// 「有进展」= 调过工具**且**至少有一个调用没失败。只看「调过工具」会把「每个调用都被拒/都报错」
+    /// 的一轮也算成进展，于是连续卡住时永远触发不了 no-progress，轮次和费用全烧在原地。
+    /// 判据与轮末推荐同源（都读 <see cref="TurnToolLedger"/>），不另写一套。
     /// </summary>
     public void CompleteGoalRound()
     {
         GoalDriver.ExitRound();
-        if (GoalDriver.RecordRoundResult(_lastTurnHadToolCalls) is { } block)
+        if (GoalDriver.RecordRoundResult(_lastTurnHadToolCalls && _turnLedger.AnySucceeded) is { } block)
         {
-            Console.WriteLine($"! 目标自动阻塞（{block.Code}）：{block.Message}");
+            Console.WriteLine(CommandOutput.Warning($"目标自动阻塞（{block.Code}）：{block.Message}"));
         }
         RebuildSystemPrompt();
     }
@@ -191,7 +271,7 @@ public sealed partial class AgentService
     public void AbortGoalRound()
     {
         GoalDriver.Abort();
-        Console.WriteLine("~ 目标自动续行已停止（目标保持原状态；/goal resume 可继续）");
+        Console.WriteLine(CommandOutput.Hint("目标自动续行已停止（目标保持原状态；/goal resume 可继续）"));
         RebuildSystemPrompt();
     }
 
@@ -217,6 +297,9 @@ public sealed partial class AgentService
         bool jobNotification = false, bool goalRound = false)
     {
         EnsureHistoryInitialized();
+        // 段落节奏按轮重置：入口已经打印过一个空行，轮首第一块不该再空一行
+        // （放在最前面——轮首压缩的提示也要按「本轮第一块」处理）。
+        OutputRhythm.Reset();
         var isJobNotification = jobNotification || JobNotifications.IsNotification(userInput);
         // 系统生成的注入轮（后台完成通知 / goal 自动续轮）：不是用户提交，不进 user 钩子、不建标题。
         var isInjected = isJobNotification || goalRound;
@@ -226,26 +309,49 @@ public sealed partial class AgentService
 
         // 本轮 token 用量基线：之后所有模型调用（含自动压缩摘要、工具循环、子代理）都算进本轮。
         // 同时快照「按模型」累计，轮末取差分写进会话文件（/usage 跨会话统计用）。
-        var usageStart = _modelAwareChat.Usage.Total;
-        var usageByModelStart = _modelAwareChat.Usage.ByModel;
+        var usageStart = _chat.Usage.Total;
+        var usageByModelStart = _chat.Usage.ByModel;
+        // 提醒命中的轮首基线（同一套差分口径，轮末在 finally 里落盘）。
+        SnapshotNudgeHits();
         LastTurnUsage = TokenUsage.Zero;
         LastTurnCost = null;
-        _toolErrors.Clear();
+        lock (_toolErrors) _toolErrors.Clear();
         _toolNameErrors.Clear();
         // 本轮是否有实际动作（至少一次工具调用）：GoalDriver 据此判定「无进展」轮次。
         _lastTurnHadToolCalls = false;
         // 轮末推荐下一步的依据：本轮工具轨迹（调过什么、最后是否失败、改了哪些文件）。
         LastTurnChangedFiles = 0;
         LastTurnChangedPaths = Array.Empty<string>();
-        _turnToolNames.Clear();
-        _turnToolOutcomes.Clear();
+        _turnLedger.Clear();
+        _statusQueryThisTurn = false;
+        // 叫停信号按轮重置：用户下一句就是讨论本身，新一轮必须从「未叫停」开始。
+        StopSignal.Clear();
+        // 「本轮只读」同理：它由 show_intent 的「只读侦察」候选置位，只管这一轮。
+        // 不复位的话用户在下一句说「可以改了」，写类工具会一直静默地被拦掉。
+        ToolPolicy.ResetTurnReadOnly();
         // 护栏按轮重置：用户下一句可能已经修好了环境，不该被上一轮的拦截永久封死
         _failureGuard.Reset();
         _repeatGuard.Reset();
+        // 工具清单快照同理：MCP 可在会话中热增删，新的一轮重新取一份
+        _persistCatalog = null;
+        // grep 的「重复模式 / 连续低产出」统计同样按轮重置：新的一轮可能有新的文件改动。
+        FilePlugin.ResetGrepStats();
 
         // 首次对话前异步刷新技能/工具清单，注入系统提示
         if (SkillsDescription.StartsWith("（技能清单加载中"))
+        {
             await RefreshSkillsDescriptionAsync();
+            _skillsSignature = SkillSignature();
+        }
+        else if (SkillSignature() is { } signature && signature != _skillsSignature)
+        {
+            // 项目在会话中途长出 / 改了 .claude/skills（实测会话 20261120-144004：从空目录起步，
+            // 15:23 才复制进 24 个技能文档）：技能根是坐标、枚举时才现查，所以这里只需要
+            // 在**项目技能实际发生变化**时重建一次清单。签名是按目录/文件元数据算的，
+            // 没变化就不重建——否则每轮都会搅动系统提示、把前缀缓存打掉。
+            _skillsSignature = signature;
+            await RefreshSkillsDescriptionAsync();
+        }
         if (ToolsDescription.StartsWith("（工具清单加载中"))
             await RefreshToolsDescriptionAsync();
         if (KnowledgeDescription.StartsWith("（知识库加载中"))
@@ -282,6 +388,9 @@ public sealed partial class AgentService
         FileChanges.StartTurn();
         // [轮末汇总] 记下轮首的改动编号，轮末只汇总编号更大的条目（上一轮的改动不算本轮）。
         var changeMark = FileChanges.LastId;
+        // [轮末提醒] 本轮启动的后台命令轮末仍在跑时提醒模型（PID 在 AgentService 之外由登记表记账）。
+        // 与登记表的 StartedAt（DateTime.Now）同一口径，只提醒本轮新增的。
+        var turnStart = DateTime.Now;
 
         // [会话事件] 一轮开始：turn/start 必须先于本轮的任何记录（包括用户消息），
         // 这样读取侧按 turn 分组时不会把用户输入算到上一轮。
@@ -295,14 +404,38 @@ public sealed partial class AgentService
             if (turnEnded) return;
             turnEnded = true;
             EmitWorkspaceChanges(turn, changeMark);
+            // 跨项目索引随轮更新（而不只在退出时写）：进程被强杀/Ctrl+C 连按两下也不会漏掉这一轮的成果。
+            // 写的是坐标卡（约 1KB），失败只记诊断日志，不影响本轮结果。
+            RecordProjectIndex();
             _sessions.AppendTurnEnd(turn, outcome, replyChars, _stepCounter);
             Events.Publish(new TurnFinishedEvent(turn, outcome, replyChars, _stepCounter));
+            // 本轮启动、到现在仍在跑的后台命令：轮末提醒一次（不杀进程，只把 PID/命令/停法交给模型）。
+            if (BackgroundCommandRegistry.StillRunningNotice(BackgroundCommandRegistry.Shared.List(), turnStart) is { } stillRunning)
+                PublishNotice(AgentNoticeLevel.Warning, stillRunning);
         }
         // 一步结束：会话事件与实时事件流走同一个出口，避免两处计数口径漂移。
         void EndStep(int stepNo, int toolCalls)
         {
             _sessions.AppendStepEnd(turn, stepNo, toolCalls);
             Events.Publish(new StepFinishedEvent(turn, stepNo, toolCalls));
+        }
+        // 用户在工具里叫停了本轮（先别动 / 沟通讨论 / 取消）：收尾并让调用方直接返回。
+        // 返回非 null 表示「已结束」，调用方必须立刻 return，不要再发模型请求。
+        string? StopTurn(int stepNo, int toolCalls, IReadOnlyDictionary<string, TokenUsage> usageStart)
+        {
+            const string reply =
+                "（本轮已按你的选择停下，没有继续执行任何操作。请直接说出你的想法，我按你说的来。）";
+            EndStep(stepNo, toolCalls);
+            PersistTurnUsage(usageStart);
+            PublishNotice(AgentNoticeLevel.Warning, StopSignal.ConsoleLine);
+            _history.Add(new ChatMessageContent(AuthorRole.Assistant, reply));
+            _sessions.AppendAssistant(reply);
+            // 收尾正文是程序自己写的，没有「已经边生成边打印过」这回事：
+            // 不清这个标记，入口会以为正文已流式输出，只补一个换行，用户什么都看不到。
+            LastReplyStreamed = false;
+            Events.Publish(new AssistantMessageEvent(reply, Partial: false));
+            EndTurn(StopSignal.Outcome ?? TurnStopSignal.DiscussOutcome, reply.Length);
+            return reply;
         }
 
         // 上一轮若因并发竞态还留着排队的完成通知，先补进本轮（正常路径为空）。
@@ -319,6 +452,39 @@ public sealed partial class AgentService
             foreach (var image in images)
                 userMessage.Items.Add(image.ToImageContent());
         _history.Add(userMessage);
+        // 本轮是不是纯只读任务（只看/分析，不要求改任何文件）。侦察预算与「先出计划」两道闸门
+        // 都以「读是为了写」为前提，对只读任务这个前提不成立：侦察就是任务本身，既没有计划可出，
+        // 也没有改动点可落地。实测会话 20261116-001706 第 4 轮全是 grep/glob/read_file，
+        // 越过 3 批后注入「先 show_intent」，模型据此弹确认，用户点了「先别动」——整轮被一个
+        // 不该存在的计划闸门掐断。判定用程序算（词表），不再为此多发一次模型请求。
+        var readOnlyTurn = !isInjected && ReadOnlyTask.LooksReadOnly(userInput);
+        // 本轮是否只读 = 用户请求本身就是只读（上面那条）**或**用户刚在 show_intent 里选了「只读侦察」
+        // （<see cref="ToolPolicy.TurnReadOnly"/>）。后者必须一起算进来，否则程序一边按只读拦写类工具，
+        // 一边仍按「要改文件」推进侦察预算、催模型落盘——两套判断互相打架。
+        // 注意它在工具循环中途才可能变 true：下面每步重新求值，不要提前快照成一个只读变量。
+        // 用户开口了：上一次 show_intent 里「先停下、讨论清楚再动手」的状态就此解除——
+        // 实测会话 20261113-103258 用户答完之后模型再调 show_intent，仍被当成「已叫停」直接拒掉。
+        if (!isInjected) Intentions?.OnUserMessage();
+
+        // 时间驱动需求闸门（见 TimeDrivenNudge）：需求里出现「自动 / 定时 / 超期 / N 天后」这类语义、
+        // 却没交代由谁触发时，在**第一次模型请求之前**就注入一次提醒，要求先把执行者说清楚。
+        //
+        // 为什么抢在动手之前：要不要做定时任务 / 后台服务属于**方案级决定**。等模型改到第二处文件
+        // （IntentNudge 的触发点）再提醒，实现方向已经定了，回头补执行者等于重做——实测会话
+        // 20261108-114541 交付的就是「页面上看着对、却永远不会自动发生」的功能（98 步、77 次
+        // read_file，clarify 与 ask_user 的调用数都是 0，show_intent 只有 1 次 41 字符的空壳）。
+        //
+        // 后台完成通知与 goal 自动续轮不是用户需求，`isInjected` 时一律跳过。
+        // 开关口径：条件先算出来，再由 NudgeGate 决定发不发——关闭时只计数不注入
+        // （见 NudgeGate：关掉的提醒照常推进自己的状态量，重新打开时行为可预期）。
+        var timeDriven = !isInjected && TimeDrivenNudge.LooksTimeDriven(userInput);
+        if (TimeDrivenNudge.HintFor(timeDriven, confirmed: false, nudged: false) is { } timeDrivenHint
+            && NudgeGate.Fire("time_driven", true))
+        {
+            _history.Add(ReminderMessage(timeDrivenHint));
+            PublishNotice(AgentNoticeLevel.Warning, TimeDrivenNudge.ConsoleLine());
+        }
+
         var maxHistory = Math.Max(10, _settings.MaxHistoryMessages);
         if (_history.Count > maxHistory)
         {
@@ -329,7 +495,12 @@ public sealed partial class AgentService
             var trimStart = HasLeadingSummary(_history) ? 2 : 1;
             var remove = SafeTrimCount(_history, maxHistory, trimStart);
             if (remove > 0)
+            {
                 _history.RemoveRange(trimStart, remove); // 保留系统消息（与摘要）
+                // 正文已经从上下文里消失，read_file 的去重缓存必须作废——否则模型再要一次
+                // 同样的内容只会收到「内容未变」，而它其实再也看不到那份正文。
+                FilePlugin.InvalidateReadCache();
+            }
         }
 
         // 会话持久化：用户输入用 user 角色（首条消息顺带生成会话标题）；
@@ -344,21 +515,25 @@ public sealed partial class AgentService
         // 执行中用户消息：本轮启动期间（压缩/钩子）用户又发了消息 → 先注入，第一次模型请求就能看到。
         await DrainUserInputsAsync(turn, ct);
 
-        // 手动工具循环（取代 SK 自动 autoInvoke）：
+        // 手动工具循环（不把工具执行交给传输层自动完成）：
         //  - 便于在主 Agent 工具调用时实时输出进度，避免长时间黑屏等待
         //  - 用 maxToolSteps 限制调用步数，防止模型失控无限循环
         var maxToolSteps = Math.Clamp(_settings.MaxToolSteps, 1, 500);
         // 构建/测试类工具单独计步：长任务的「改 → 构建 → 看报错 → 再改」循环
         // 不该吃掉写代码的 50 步预算（实测会话里 7 次后台构建 + 15 次轮询直接烧光一轮）。
         var maxVerifySteps = Math.Clamp(_settings.MaxVerifySteps, 1, 200);
-        var settings = new OpenAIPromptExecutionSettings
+        var settings = new ChatRequestOptions
         {
-            FunctionChoiceBehavior = BuildToolChoiceBehavior(),
-            Temperature = (float)_settings.Temperature,
+            ToolChoice = BuildToolChoice(),
+            Tools = _tools,
+            Temperature = _settings.Temperature,
             MaxTokens = _settings.MaxTokens,
         };
 
         var toolSteps = 0;
+        // 步数用尽后的「落盘轮」计数：只开放写文件类工具，最多 StepBudget.MaxFlushTurns 轮。
+        // 声明在循环外层，否则每次 continue 回循环头就被清零，上限失效。
+        var flushTurns = 0;
         var verifySteps = 0;
         // 构建/测试预算用尽只提示一次：禁用后模型仍可用其它工具继续很多步，
         // 若不置位，每轮循环都会往历史里重复追加同一句注入文案。
@@ -366,6 +541,94 @@ public sealed partial class AgentService
         // 单轮中途压缩的次数上限：每压一次都是一次完整摘要请求（几十秒 + 费用），
         // 极端情况下（工具每步都产出上万字符）也不该无限压下去。
         var midTurnCompactions = 0;
+        // 次数用尽后的兜底提示只发一次：此后每步都会继续超阈值，不置位就会每步刷屏。
+        var midTurnCapNotified = false;
+        // 摘要请求连续失败次数（成功清零）与退避提示是否已发：连续失败 MaxMidTurnSummaryFailures 次后
+        // 本轮只做结构性折叠，见 PlanMidTurnCompaction。
+        var summaryFailureStreak = 0;
+        var summaryBackoffNotified = false;
+        // 验证密度提醒的累计计数：自上次构建/测试以来又改了几处文件。
+        // **不清零**（见 VerifyReminder）：按窗口升级提醒（3 / 6 / 9 处），越逾期文案越重；
+        // 累计到硬阈值时置下面的一次性标记，强制下一步只开放验证类工具——
+        // 第一版「达到阈值就清零重放」会让同一句话每 3 处原样重来一遍，模型只会当背景音。
+        var unverifiedWrites = 0;
+        var forceVerify = false;
+        // 目下这个项目到底验证得了吗：三条收紧轮（验证密度 / 侦察写 / 落盘）都先问它。
+        // 按目录缓存：探测要读盘（向上找 3 层的 .slnx / package.json / pyproject.toml…），
+        // 每批工具后都重算会把热路径变成 IO 抖动，而目录布局在一次会话里几乎不变。
+        // 用完即弃的临时目录同理——不值得为「用户中途新建了 package.json」再加失效逻辑。
+        var verificationProbe = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+        bool CanVerifyHere()
+        {
+            if (verificationProbe.TryGetValue(WorkingRoot, out var cached)) return cached;
+            var ok = BuildPlugin.HasRunnableVerification(WorkingRoot);
+            verificationProbe[WorkingRoot] = ok;
+            return ok;
+        }
+        // 本次请求实际下发了哪些函数（null = 全部）。
+        // 执行侧据此核对「模型调的到底是不是它看得见的工具」，见 ToolOfferGuard。
+        IReadOnlySet<string>? offeredFunctions = ToolOfferGuard.Offered(settings.ToolChoice?.Functions);
+        // 侦察预算的累计计数：自上次写文件/验证以来连续几步只在读代码。
+        // **不清零**（见 ReconBudget）：按窗口升级提醒，越逾期文案越重；第 2 次提醒（16 步）
+        // 起先用工具集收紧——一轮内禁用纯读类工具，让「读不到新东西」成为事实约束；
+        // 连续 24 步仍未落盘再升级为只开放写文件类工具。实测纯劝告连说 4 次都被忽略，
+        // 会话 20261107-174717 里提醒 12 次之后 `grep` 反而从 25 涨到 52（`edit_file` 只有 10 次）：
+        // 模型换的不是做法，而是换关键词继续搜，所以 16 步就必须让读类工具真的用不了。
+        var reconSteps = 0;
+        var forceReconReads = false;
+        var forceReconWrite = false;
+        // 收尾沉淀提醒的本轮状态：见过 present（或把成品交付到项目之外）/ 已 note_knowledge /
+        // 已提醒过（见 KnowledgeNudge）。放在循环外层，交付之后只提醒一次；本轮记过知识就不再打扰。
+        var presentedThisTurn = false;
+        // 「交付」的口径不止 present：copy_file 把成品写到项目外同样是交付。
+        // 实测会话 20261126-135729 全程没调 present，提醒一次都没发出来，新经验随会话蒸发。
+        var deliveredThisTurn = false;
+        var knowledgeNotedThisTurn = false;
+        var knowledgeNudged = false;
+        // 计划优先提醒的本轮状态：是否已 show_intent / 未出计划改了几处文件 / 是否已提醒（见 IntentNudge）。
+        // 同样放在循环外层，一轮最多提醒一次——每次提醒都要占一段上下文，不能每步刷屏。
+        // 这几个闩锁是**任务级**的（见 TaskNudgeState）：清单还有未完成项时沿用上一轮，
+        // 否则同一个任务跨轮后会被重新催一遍「先出计划 / 先建清单」。
+        var carried = TaskNudgeState.Carry(_taskNudgeState, Todos?.Items);
+        var plannedThisTurn = carried.Planned;
+        var writesWithoutPlan = 0;
+        var intentNudged = carried.IntentNudged;
+        // 已拍板结论提醒的本轮状态（见 DecisionNudge）：一轮最多提醒一次。
+        // 它比通用「先出计划」提醒更早触发（第一处写操作），命中后同时置位 intentNudged。
+        var decisionNudged = carried.DecisionNudged;
+        // 重复展示闸门的状态：本轮 show_intent 调了几次 / 是否已提醒（见 IntentNudge.RepeatHintFor）。
+        // plannedThisTurn 是一次性闩锁，一旦置位，上面三条「还没展示计划」的提醒整轮沉默——
+        // 因此第二次调用此前完全无人看守（实测会话 20261107-083551 在第 40、117 个事件各调了一次）。
+        var intentShownCount = 0;
+        var intentRepeatNudged = false;
+        // 长轮次闸门：本轮工具步数跨过 IntentNudge.LongTurnThreshold 时是否已提醒（见 LongTurnHintFor）。
+        // 单独一个闩锁：它与上面三条的触发条件不同（不看写了几处、也不看连续只读），
+        // 但一旦提醒过，就等价于「计划已被催过」，因此命中时同时置位 intentNudged。
+        var intentLongNudged = false;
+        // 任务清单提醒的本轮状态：是否已 todo_write / 未建清单改了几处文件 / 是否已提醒（见 TodoNudge）。
+        // 同样放在循环外层，一轮最多提醒一次——TodoPlugin 的空清单提示只有模型主动 todo_read
+        // 才有机会说出口，实测真实任务里 todo 相关调用数为 0，那段提示从未出现。
+        var todoWrittenThisTurn = carried.TodoWritten;
+        var writesWithoutTodo = 0;
+        var todoNudged = false;
+        // 任务清单滞后提醒的状态：自上次 todo_write 以来的**工具步数** / 是否已提醒（见 TodoNudge.StaleHintFor）。
+        // 上面那条只管「还没建清单」，清单一旦建好就整轮沉默——于是中区面板可以挂着同一个「当前步骤」
+        // 一整个子任务不动（实测会话 20261115-163855：16:43 建清单，之后 22 次工具调用、6 分钟后才更新）。
+        // 计步而不是计「改了几处文件」：读文件、跑构建同样会让面板离实际进度更远。
+        // 计数不跨轮延续（与 TaskNudgeState 的取舍一致）：轮首从 0 起，最多误报少一次，不会误报多一次。
+        var stepsSinceTodoUpdate = 0;
+        var todoStaleNudged = false;
+        // 本轮是否有工具目标命中清单条目——命中说明面板能靠推断自己往前走，不必催模型。
+        // 面板是终端才有的东西，但「清单与实际动作是否对得上」这件事在这里同样可算：
+        // 条目多半带文件名/动作词，工具目标（FormatCallTarget）里本来就有。算得出来就别求模型。
+        var todoInferenceMatched = false;
+        // 执行中进度询问之后的自动续行一轮最多一次（见 StatusQueryNudge）。
+        var statusContinued = false;
+        // 验证过期提醒的本轮状态：自上次**成功**验证以来改了几处文件 / 是否已提醒（见 VerifyStaleness）。
+        // 用 NotVerifiedYet(-1) 起手：本轮还没成功验证过时写操作不计数，那条路径归 VerifyReminder 管。
+        // 实测会话 20261107-083551：npm run build:prod 成功 51.9s 后又改 Index.vue，只好再跑一次 52.3s。
+        var staleWrites = VerifyStaleness.NotVerifiedYet;
+        var staleNudged = false;
         // 以下三个计数必须声明在工具循环**外层**：空回复/截断续写都是 `continue` 回到循环开头，
         // 若声明在循环体内会被重置，重试上限失效（曾经真的会无限重试）。
         // 空回复重试次数：网关持续返回空内容时不至于一直重试烧 token。
@@ -373,6 +636,11 @@ public sealed partial class AgentService
         // 输出被截断后的自动续写次数，以及已经写出的前半段正文（续写只返回后半段）。
         var truncationContinuations = 0;
         var assembledReply = new StringBuilder();
+        // 真实注入了「工具调用次数已用完」才置位。交付前用它核对模型的「预算耗尽」说法——
+        // 没注入过却声称耗尽就是伪造（实测 20261106-223346 在 60/150 步就这么说），见 DeliveryCheck。
+        var budgetExhaustedNotified = false;
+        // 交付前的真实性闸门一轮只拦一次：被拦后模型若仍坚持同样说法，就按它说的交付，不无限打回。
+        var deliveryChecked = false;
         // 标记「忙」：此刻起后台任务完成走队列注入，而不是唤醒输入循环（避免并发开轮）。
         // finally 里必须复位并冲刷队列——早期 return / 异常都不能把通知永远卡在队列里。
         Interlocked.Exchange(ref _inTurn, 1);
@@ -382,45 +650,136 @@ public sealed partial class AgentService
             {
                 ct.ThrowIfCancellationRequested();
 
+                // 下一次模型请求前再取一次执行中消息：上一批工具之后的取用点在上一步的
+                // 中途压缩**之前**，而压缩本身就是一次几十秒的模型请求——用户在这段时间里
+                // 发的消息要一直等到下一批工具跑完才会被看到（实测会话 20261111-100856：
+                // 用户 10:17:30 发的「定时任务在另一个平台上…」正好落进 61 秒的压缩窗口，
+                // 从未进入历史，模型接着按旧理解继续追问）。队列为空时这里是空操作。
+                await DrainUserInputsAsync(turn, ct);
+
                 // [会话事件] 一步 = 一次模型请求 + 其后的工具执行；步内编号每轮从 1 开始。
                 var step = ++_stepCounter;
                 var attempt = 0;
                 _sessions.AppendStepStart(turn, step);
                 Events.Publish(new StepStartedEvent(turn, step));
 
-                // 达到步数上限：禁用工具再问一次，强制模型给出结论
+                // 每次模型请求前按当前状态重算工具集：上一轮为收尾/侦察临时收紧的
+                // 「只写文件」绝不能泄漏到下一轮，否则模型会在看不了代码的情况下一直打转。
+                // 唯一需要跨轮保持的是构建/测试预算用尽（一旦用完，本轮不再恢复）。
+                settings.ToolChoice = verifyBudgetNotified
+                    ? BuildToolChoice(excludeVerification: true)
+                    : BuildToolChoice();
+
+                // 这个目录真的验证得了吗：落盘轮与强制验证轮都先问它。
+                // 验证类工具在非构建项目里一个都跑不起来，开一轮空表只会白烧一次请求，计数还不会清零。
+                var canVerify = CanVerifyHere();
+                // 达到步数上限：先给有限轮「只写文件」的落盘机会，再禁用工具强制收尾。
+                // 直接一次性禁工具会让模型把没写完的代码贴进正文（实测 20261106-223346），
+                // 用户还得手工复制——落盘轮保证交付物真的落在文件里。
                 if (toolSteps >= maxToolSteps)
                 {
-                    _history.Add(InjectedUserMessage(
-                        "你已接近本会话允许的最大工具调用次数。请立即基于已有信息给出最终结论，不要调用任何工具。"));
-                    settings = new OpenAIPromptExecutionSettings
+                    // 写类工具这一轮根本跑不起来时没有「落盘轮」可言：那一轮只开放写文件类工具，
+                    // 而它们可能正被只读/计划模式拦着、或被允许清单排除——开了也是空表。
+                    // 用收紧后的实际工具表判断，不要另写一套「哪些模式会拦写类工具」的推测。
+                    if (flushTurns < StepBudget.MaxFlushTurns && TightenedChoice(writeOnly: true) is { } flushChoice)
                     {
-                        FunctionChoiceBehavior = FunctionChoiceBehavior.None(),
-                        Temperature = (float)_settings.Temperature,
-                        MaxTokens = _settings.MaxTokens,
-                    };
+                        flushTurns++;
+                        _history.Add(ReminderMessage(
+                            StepBudget.FlushMessage(flushTurns, StepBudget.MaxFlushTurns)));
+                        PublishNotice(AgentNoticeLevel.Warning,
+                            StepBudget.FlushConsoleLine(flushTurns, StepBudget.MaxFlushTurns));
+                        settings = flushChoice;
+                    }
+                    else
+                    {
+                        // 这是**唯一**真实的耗尽信号，交付前的 DeliveryCheck 据此判断模型的说法是真是假。
+                        budgetExhaustedNotified = true;
+                        _history.Add(ReminderMessage(
+                            "工具调用次数已用完。请基于已有信息给出最终结论，不要调用任何工具；"
+                            + "若仍有未落盘的改动，请明确列出「未完成项」，不要把代码贴进正文。"));
+                        // 强制收尾只回文本：不再白带几十个工具 Schema（见 ChatRequestOptions.TextOnly）。
+                        settings = ChatRequestOptions.TextOnly(_settings.MaxTokens, _settings.Temperature);
+                    }
                 }
                 // 构建/测试预算用尽：只禁用这三个工具，其它工具照常——
                 // 长任务不会因为构建次数多而整轮被强制收尾，模型可以继续改代码并说明未验证原因。
                 else if (!verifyBudgetNotified && verifySteps >= maxVerifySteps)
                 {
                     verifyBudgetNotified = true;
-                    _history.Add(InjectedUserMessage(StepBudget.VerificationExhaustedMessage(maxVerifySteps)));
+                    _history.Add(ReminderMessage(StepBudget.VerificationExhaustedMessage(maxVerifySteps)));
                     PublishNotice(AgentNoticeLevel.Warning,
                         $"! 构建/测试步数 {verifySteps}/{maxVerifySteps} 已用完，本轮不再允许调用 run_build / run_tests / run_lint");
-                    settings = new OpenAIPromptExecutionSettings
+                    settings = new ChatRequestOptions
                     {
-                        FunctionChoiceBehavior = BuildToolChoiceBehavior(excludeVerification: true),
-                        Temperature = (float)_settings.Temperature,
+                        ToolChoice = BuildToolChoice(excludeVerification: true),
+                        Tools = _tools,
+                        Temperature = _settings.Temperature,
                         MaxTokens = _settings.MaxTokens,
                     };
                 }
+                // 侦察预算强制：连续 24 步一处文件都没改，说明前面的分级劝告全被忽略。
+                // 劝不动就改事实约束——这一轮只开放写文件类工具，让「读不到新东西」成为干活的起点。
+                // 只作用于**一次请求**（下轮循环头会重算回完整工具集），不会把模型永久困在只写状态；
+                // 越过多倍硬阈值（24/48/…）会再次强制，中间不再逐句重复同一段文案。
+                // 只读轮把此前批次置位的强制标记一并作废：它们是「该落盘了」的刑具，
+                // 而用户刚在 show_intent 里明确要求这一轮别动文件——两张表合起来只剩空表。
+                // 只写轮同理：写类工具被只读/计划模式或允许清单排除时，拼出来的是一张**空表**，
+                // 模型白等一次请求、下批计数还在，于是隔三差五再发一张空表。
+                // 判据用「收紧后还剩几个工具」，不另写一套「哪些模式会拦写类工具」的推测。
+                else if (ToolPolicy.TurnReadOnly)
+                {
+                    forceReconWrite = false;
+                    forceReconReads = false;
+                }
+                else if (forceReconWrite)
+                {
+                    if (TightenedChoice(writeOnly: true) is { } writeChoice)
+                    {
+                        settings = writeChoice;
+                        PublishNotice(AgentNoticeLevel.Warning, ReconBudget.ConsoleLine(reconSteps));
+                    }
+                    forceReconWrite = false;
+                    forceReconReads = false;
+                }
+                // 侦察预算收紧：第 2 次提醒（16 步）起，这一轮禁用 grep / glob / read_file / file_outline。
+                // 为什么 16 步而不是等 24 步：实测会话 20261107-174717 里「16 步（第 2 次提醒）」
+                // 触发 2 次、`grep` 却从 25 涨到 52——光加重措辞只会让模型换个关键词继续搜，
+                // 必须让读类工具在事实层面消失，它才会转向 edit_file 落下第一版改动。
+                // 只作用于**一次请求**（下轮循环头重新计算工具集），不会把模型永久困住；
+                // 每跨一个窗口（16/24/32…）重新收紧一次，中间不逐句重复。
+                else if (forceReconReads)
+                {
+                    forceReconReads = false;
+                    // 剔除读类后若一个工具都不剩（允许清单里只有 grep / read_file 之类），
+                    // 这一轮同样没法干活——宁可保持完整工具集，也别发一张空表。
+                    if (TightenedChoice(noRecon: true) is { } reconChoice)
+                    {
+                        settings = reconChoice;
+                        PublishNotice(AgentNoticeLevel.Warning, ReconBudget.ConsoleLine(reconSteps));
+                    }
+                }
+                // 验证密度强制：累计 9 处改动一次都没验证过，说明前面的分级提醒全被忽略。
+                // 与侦察预算同一套思路——劝不动就改事实约束：这一轮**只开放验证类工具**，
+                // 让「必须拿到构建/测试结果」成为干活的起点，而不是继续请求模型配合。
+                // 只作用于一次请求（下轮循环头重算回完整工具集），验证过一次计数就归零；
+                // 构建/测试预算已经用尽时不再强制（那三个工具本就被禁用，强开只会自相矛盾）。
+                else if (forceVerify)
+                {
+                    forceVerify = false;
+                    if (!verifyBudgetNotified && canVerify && TightenedChoice(verifyOnly: true) is { } verifyChoice)
+                    {
+                        settings = verifyChoice;
+                        PublishNotice(AgentNoticeLevel.Warning, VerifyReminder.ConsoleLine(unverifiedWrites));
+                    }
+                }
+
+                // 这一轮实际下发了哪些函数：上面每条分支都可能换了工具集，
+                // 必须在**所有分支之后**取，执行侧才核对得上（见 ToolOfferGuard）。
+                offeredFunctions = ToolOfferGuard.Offered(settings.ToolChoice?.Functions);
 
                 // 调用模型：默认流式（正文边生成边显示，思考期不再整块黑屏）。
                 // 网关不支持 streaming（首块之前就抛错）时自动回退到非流式，行为与旧版一致；
                 // 已经输出过正文再出错则不重试，避免同一段文字打印两遍。
-                // 一次模型调用：默认流式（正文边生成边显示），网关不支持流式（首块之前就抛错）
-                // 时回退非流式。streamedAny 供外层判断“已经打印过正文，不能再重试”。
                 var streamedAny = false;
                 // 本次调用的 finish_reason：流式从最后一个 chunk 取，非流式从响应元数据取。
                 // 用来识别「输出被 MaxTokens 截断」，避免把半句话当成完整结论。
@@ -436,13 +795,23 @@ public sealed partial class AgentService
                     var requestMessages = _history.Count;
                     var requestTokens = EstimateHistoryTokens();
                     var requestMaxTokens = settings.MaxTokens ?? 0;
+                    // 第二个数（校准后 token）与 MaxContextTokens 同口径：复盘时才能直接判断
+                    // 「该不该压缩」，不必拿原始估算单位去跟 token 阈值比（两者差一倍以上）。
+                    // 还没有任何真实用量样本时**不写**——ToTokens 在没有比值时会原样返回，
+                    // 那样写下去等于用估算值冒充校准值，比不写更容易误导。
                     _sessions.AppendRequestHeader(turn, step, attemptNo, requestModel, requestMessages,
-                        requestTokens, requestMaxTokens, _settings.UseStreaming);
+                        requestTokens, requestMaxTokens, _settings.UseStreaming,
+                        _contextCalibration.RatioFor(requestModel) is null
+                            ? null
+                            : _contextCalibration.ToTokens(requestTokens, requestModel));
                     Events.Publish(new ModelRequestStartedEvent(turn, step, attemptNo, requestModel,
                         requestMessages, requestTokens, requestMaxTokens, _settings.UseStreaming));
                     LastReplyStreamed = false;
                     streamedAny = false;
                     callFinishReason = null;
+                    // 校准基线：只认「这次调用前后恰好多了 1 次请求」的差分，
+                    // 不用 LastRequest——它可能是并发的子代理/压缩摘要请求，口径对不上。
+                    var usageBeforeCall = _chat.Usage.Total;
                     try
                     {
                         ChatMessageContent result;
@@ -463,14 +832,23 @@ public sealed partial class AgentService
                                 // 回退只会让用户再白等一个完整的 120 秒。
                                 callFinishReason = null;
                                 result = await CompleteBlockingAsync(settings, thinkSw, ct);
-                                callFinishReason = OutputTruncation.TryGetFinishReason(result.Metadata);
+                                callFinishReason = result.FinishReason;
                             }
                         }
                         else
                         {
                             result = await CompleteBlockingAsync(settings, thinkSw, ct);
-                            callFinishReason = OutputTruncation.TryGetFinishReason(result.Metadata);
+                            callFinishReason = result.FinishReason;
                         }
+
+                        // 用网关真实 prompt_tokens 校准估算（见 ContextCalibration）：之后的压缩阈值、
+                        // 中途预检与 /status 都按真实 token 口径判断，不再「真实四五成就压」。
+                        var callUsage = _chat.Usage.Total - usageBeforeCall;
+                        if (callUsage.Requests == 1
+                            && _contextCalibration.Observe(requestModel, requestTokens, callUsage.PromptTokens))
+                            DebugLog.Write(DebugLog.Category.Context,
+                                $"估算校准 model={requestModel} 估算={requestTokens} 单位 实际={callUsage.PromptTokens} tokens"
+                                + $" 比值={_contextCalibration.RatioFor(requestModel):0.###}");
 
                         var contentChars = result.Content?.Length ?? 0;
                         var toolCallCount = result.Items.OfType<FunctionCallContent>().Count();
@@ -515,12 +893,16 @@ public sealed partial class AgentService
                     }
                     catch (Exception ex) when (CanUseFallback(ct, ex, streamedAny))
                     {
-                        // 备用模型：仅在“还没输出过正文 + 不是用户取消 + 属于暂时不可用”时切换一次。
+                        // 备用模型：仅在“还没输出过正文 + 不是用户取消 + 属于暂时不可用/网关不认这个模型名”时切换一次。
                         // 切换后本会话继续用备用模型（/model 可切回），避免每轮都先撞一次失败。
                         var previous = CurrentModel;
                         var fallback = FallbackModel!;
+                        // 「不认识模型名」与「暂时不可用」的处置不同：前者换名即可，后者值得稍后重试。
+                        var reason = ModelNameResolver.IsUnknownModel(ex)
+                            ? $"网关不认识模型 {previous}"
+                            : $"模型 {previous} 暂不可用（{SummarizeException(ex)}）";
                         PublishNotice(AgentNoticeLevel.Warning,
-                            $"~ 模型 {previous} 暂不可用（{SummarizeException(ex)}），已切换到备用模型 {fallback} 重试...");
+                            $"~ {reason}，已切换到备用模型 {fallback} 重试...");
                         CurrentModel = fallback;
                         usedFallback = true;
                         response = await CallModelAsync();
@@ -538,9 +920,10 @@ public sealed partial class AgentService
                         DebugLog.Write(DebugLog.Category.Context,
                             $"上下文超窗，强制压缩后重试（{SummarizeException(ex)}）");
 
-                        if (!await CompactHistoryAsync(ct, force: true))
+                        if (!(await CompactHistoryAsync(ct, force: true, reason: "overflow")).Compacted)
                         {
                             var dropped = DropOldestForOverflow(_history);
+                            if (dropped > 0) FilePlugin.InvalidateReadCache();
                             PublishNotice(AgentNoticeLevel.Warning, dropped > 0
                                 ? $"~ 压缩不可用，已丢弃最旧的 {dropped} 条消息以腾出窗口"
                                 : "~ 历史无可压缩/可丢弃的内容，重试可能仍然失败");
@@ -573,7 +956,7 @@ public sealed partial class AgentService
 
                 // 网关在响应里返回了真实 usage：更新本轮用量与费用估算（每次模型调用后都更新，
                 // 中途异常退出时至少保留已完成那几次调用的用量）。
-                LastTurnUsage = _modelAwareChat.Usage.Total - usageStart;
+                LastTurnUsage = _chat.Usage.Total - usageStart;
                 LastTurnCost = TokenCost.Compute(LastTurnUsage, PricingFor(CurrentModel));
 
                 DebugLog.Write(DebugLog.Category.Gateway,
@@ -591,11 +974,14 @@ public sealed partial class AgentService
                 var calls = ResolveToolNames(response);
 
                 // 输出截断（finish_reason=length / max_tokens）：正文看着正常，实际是被 MaxTokens 切掉的。
-                // 带工具调用时参数 JSON 可能是半截，执行前先提醒；纯文本则自动续写，避免把半句话当结论交付。
+                // 断流（没有 [DONE]、也没有 finish_reason）同样算「没写完」，走同一套动作：
+                // 带工具调用时参数 JSON 可能是半截，执行前先提醒；纯文本则自动续写，避免把半截答案当结论交付。
+                var interrupted = response.Interrupted;
                 var truncation = OutputTruncation.Decide(
-                    callFinishReason, calls.Count > 0, truncationContinuations);
+                    callFinishReason, calls.Count > 0, truncationContinuations, interrupted: interrupted);
                 if (truncation == TruncationAction.WarnToolArgs)
-                    PublishNotice(AgentNoticeLevel.Warning, OutputTruncation.ToolArgsNotice(callFinishReason));
+                    PublishNotice(AgentNoticeLevel.Warning,
+                        OutputTruncation.ToolArgsNotice(callFinishReason, interrupted));
 
                 if (calls.Count == 0)
                 {
@@ -633,21 +1019,70 @@ public sealed partial class AgentService
                     {
                         truncationContinuations++;
                         PublishNotice(AgentNoticeLevel.Warning, OutputTruncation.ContinueNotice(
-                            callFinishReason, truncationContinuations, OutputTruncation.DefaultMaxContinuations));
+                            callFinishReason, truncationContinuations, OutputTruncation.DefaultMaxContinuations,
+                            interrupted));
                         assembledReply.Append(reply);
                         _history.Add(new ChatMessageContent(AuthorRole.Assistant, reply));
-                        _history.Add(InjectedUserMessage(OutputTruncation.ContinuePrompt));
+                        _history.Add(InjectedUserMessage(interrupted
+                            ? OutputTruncation.InterruptedContinuePrompt
+                            : OutputTruncation.ContinuePrompt));
                         EndStep(step, 0);
                         continue;
                     }
 
                     if (truncation == TruncationAction.DeliverWithWarning)
-                        PublishNotice(AgentNoticeLevel.Warning, OutputTruncation.DeliverNotice(truncationContinuations));
+                        PublishNotice(AgentNoticeLevel.Warning,
+                            OutputTruncation.DeliverNotice(truncationContinuations, interrupted));
 
                     if (assembledReply.Length > 0)
                     {
                         assembledReply.Append(reply);
                         reply = assembledReply.ToString();
+                    }
+
+                    // 交付前的真实性闸门（见 DeliveryCheck）：模型只能在「感觉」预算耗尽时凭猜说出口，
+                    // 而真实步数只有这里知道。实测 20261106-223346 在 60/150 步就宣称「本会话工具调用已达上限」，
+                    // 然后把 90 行 C# 贴进正文、把接口实现与数据库迁移甩给用户——交付物根本编译不过。
+                    // 还有余量就打回一次：用真实剩余步数要求它继续用工具落盘，不要把成品代码贴进聊天。
+                    // 放在 assembledReply 拼接之后，打回时带的是完整正文；打回后清空，避免下一轮重复拼接。
+                    if (!deliveryChecked
+                        && DeliveryCheck.NeedsRetry(reply, budgetExhaustedNotified, toolSteps, maxToolSteps) is { } delivery)
+                    {
+                        // 闩锁先置位（与其它提醒同一口径）：关掉后不该因为「没打回」而反复判定。
+                        deliveryChecked = true;
+                        if (NudgeGate.Fire("delivery", true))
+                        {
+                            PublishNotice(AgentNoticeLevel.Warning, delivery.ConsoleLine);
+                            _history.Add(new ChatMessageContent(AuthorRole.Assistant, reply));
+                            _history.Add(InjectedUserMessage(delivery.Prompt));
+                            assembledReply.Clear();
+                            EndStep(step, 0);
+                            continue;
+                        }
+                    }
+
+                    // 执行中问过进度、模型汇报完就收尾、清单还没做完 → 自动续一次（见 StatusQueryNudge）。
+                    // 汇报本身是给用户看的正文：照常显示并以 partial 落盘，再注入续行提醒回到工具循环。
+                    if (StatusQueryNudge.ContinueHintFor(_statusQueryThisTurn,
+                            StatusQueryNudge.HasUnfinished(Todos?.Items),
+                            StatusQueryNudge.EndsWithQuestion(reply), statusContinued) is { } statusHint)
+                    {
+                        statusContinued = true;
+                        if (NudgeGate.Fire("status_continue", true))
+                        {
+                            if (!streamedAny)
+                                Console.WriteLine(MarkdownRenderer.Render(
+                                    reply, _settings.RenderMarkdown && !Console.IsOutputRedirected,
+                                    Math.Max(20, TerminalUi.SafeWindowWidth() - 1), gutter: true));
+                            PublishNotice(AgentNoticeLevel.Info, StatusQueryNudge.ConsoleLine());
+                            _history.Add(new ChatMessageContent(AuthorRole.Assistant, reply));
+                            _sessions.AppendAssistant(reply, partial: true);
+                            Events.Publish(new AssistantMessageEvent(reply, Partial: true));
+                            _history.Add(ReminderMessage(statusHint));
+                            assembledReply.Clear();
+                            EndStep(step, 0);
+                            continue;
+                        }
                     }
 
                     // 模型给出最终文本，循环结束
@@ -686,18 +1121,22 @@ public sealed partial class AgentService
                     if (!streamedAny)
                         Console.WriteLine(MarkdownRenderer.Render(
                             narration, _settings.RenderMarkdown && !Console.IsOutputRedirected,
-                            Math.Max(20, TerminalUi.SafeWindowWidth() - 1)));
+                            Math.Max(20, TerminalUi.SafeWindowWidth() - 1), gutter: true));
                     _sessions.AppendAssistant(narration, partial: true);
                     Events.Publish(new AssistantMessageEvent(narration, Partial: true));
                 }
 
-                // 会话持久化：记录模型请求的工具调用（必须排在旁白之后，保持「先说后做」的顺序）
+                // 会话持久化：记录模型请求的工具调用（必须排在旁白之后，保持「先说后做」的顺序）。
+                // 记**解析后**的插件名：模型只写函数名（工具表会全局解析）时 call.PluginName 是空的，
+                // 直接落盘会让续聊 / 导出 / 统计里只剩一个裸函数名，看不出它属于哪个插件。
+                // 清单同时留给本轮的结果落盘用（PersistToolResult 必须写同一个插件名，否则
+                // 同一调用的 call / result 两行会一个有名一个空——见 PersistedIdentity）。
+                var persistCatalog = ToolNameResolver.Catalog(_tools);
+                _persistCatalog = persistCatalog;
                 foreach (var call in calls)
                 {
-                    _sessions.AppendToolCall(
-                        call.PluginName ?? "",
-                        call.FunctionName ?? "",
-                        call.Arguments);
+                    var (plugin, function) = ToolNameResolver.PersistedIdentity(call, persistCatalog);
+                    _sessions.AppendToolCall(plugin, function, call.Arguments);
                 }
 
                 // 执行本轮工具调用：相邻的纯读工具（[ToolContract(Parallel = true)]）并发执行，其余串行；
@@ -713,28 +1152,130 @@ public sealed partial class AgentService
                 var stepsBefore = toolSteps;
                 var verifyBefore = verifySteps;
                 // 构建/测试类工具走独立预算：既不算进 50 步，也不会因为普通工具步数耗尽而被连带禁用。
+                // 收尾沉淀提醒需要知道本批是否出现 present / note_knowledge（同批出现时不必再提醒）。
+                var batchPresented = false;
+                var batchNoted = false;
+                // 计划优先提醒需要知道本批是否出现了 show_intent、以及「没出计划就写文件」的处数。
+                // 同一批里既有 show_intent 又有写操作时按「已出计划」算（模型可能先展示再动手）。
+                // intentShownCount 是整轮的累计次数（重复展示闸门用），因此在这里累加而不是只置 bool。
+                var batchPlanned = false;
+                // 任务清单提醒需要知道本批是否出现了清单刷新（todo_write / todo_mark；同批出现时不必再提醒）。
+                var batchTodoWritten = false;
                 foreach (var call in calls)
                 {
+                    if (IntentNudge.IsIntentTool(call.FunctionName)) { batchPlanned = true; intentShownCount++; }
+                    // 构建/测试类工具走独立预算；本批算不算「验证过」不在这里猜，见执行后的结论循环。
                     if (StepBudget.IsVerificationTool(call.FunctionName)) verifySteps++;
                     else toolSteps++;
+                    if (KnowledgeNudge.IsPresentTool(call.FunctionName)) batchPresented = true;
+                    if (KnowledgeNudge.IsNoteTool(call.FunctionName)) batchNoted = true;
+                    if (TodoNudge.IsTodoUpdateTool(call.FunctionName)) batchTodoWritten = true;
                 }
                 // 有实际动作：GoalDriver 的「连续无进展」按这个标记判定（无工具调用的自动续轮 = 空转）。
                 _lastTurnHadToolCalls = true;
-                await ExecuteToolCallsAsync(calls, ct);
+                await ExecuteToolCallsAsync(calls, ct, offeredFunctions);
+
+                // 工具结果按模型原始顺序取出：既用于发布事件（与历史/会话落盘一致，供 stream-json 等宿主消费），
+                // 也用于下面按**实际结果**判定本批改了几处、有没有验证过。
+                var toolResults = _history.Skip(historyBeforeTools)
+                    .SelectMany(m => m.Items.OfType<FunctionResultContent>())
+                    .ToList();
+                for (var i = 0; i < calls.Count && i < toolResults.Count; i++)
                 {
-                    // 工具结果按模型原始顺序发布（与历史/会话落盘一致），供 stream-json 等宿主消费。
-                    var results = _history.Skip(historyBeforeTools)
-                        .SelectMany(m => m.Items.OfType<FunctionResultContent>())
-                        .ToList();
-                    for (var i = 0; i < calls.Count && i < results.Count; i++)
-                    {
-                        var isError = results[i].CallId is { Length: > 0 } id && _toolErrors.Remove(id);
-                        var content = results[i].Result?.ToString();
-                        OnToolResult?.Invoke(calls[i], content, isError);
-                        Events.Publish(new ToolFinishedEvent(
-                            calls[i].Id ?? "", calls[i].FunctionName ?? "", isError, content));
-                    }
+                    var isError = toolResults[i].CallId is { Length: > 0 } id && TakeToolError(id);
+                    var content = toolResults[i].Result?.ToString();
+                    OnToolResult?.Invoke(calls[i], content, isError);
+                    Events.Publish(new ToolFinishedEvent(
+                        calls[i].Id ?? "", calls[i].FunctionName ?? "", isError, content));
                 }
+
+                // 技能工具调用成功后立即重建技能清单：模型自己改完技能，下一步 list_skills / 系统提示
+                // 就能看见新内容（不然要等下一轮开头按目录指纹发现变化，本轮的后续步骤仍看到旧清单）。
+                // 成功与否只认结果（与终端 isError 同一套 ToolFailure 判定），不按调用名猜。
+                var skillChanged = false;
+                for (var i = 0; i < calls.Count && i < toolResults.Count; i++)
+                {
+                    if (!IsSkillMutationTool(calls[i].FunctionName)) continue;
+                    if (ToolFailure.IsFailure(calls[i], toolResults[i].Result?.ToString())) continue;
+                    skillChanged = true;
+                    break;
+                }
+                if (skillChanged)
+                    await RefreshSkillsDescriptionAsync();
+
+                // 本批「改了几处、验证过没有」只按**结果**判定，不按调用名猜：
+                //  • 验证原先只看 StepBudget.IsVerificationTool（仅 run_build / run_tests / run_lint），
+                //    于是用 run_command 跑的构建（`npm run build`、`dotnet test`、后台 + wait_command）
+                //    明明验证过了、计数却一直涨；现在与「验证过期」共用 VerifyStaleness.Classify 一套口径。
+                //    自写脚本（`node check.js`）仍不算验证——那与过期提醒同一取舍：只认构建形态的命令，
+                //    否则一句 `dir` 成功就能把计数清零。
+                //  • 写类调用失败（oldText 不唯一、路径不存在）等于文件没动，不该算作待验证的改动。
+                //
+                // 两个计数刻意分开，别合并：
+                //  • batchWrites 只数**项目里**的改动——写在临时脚本目录（<WorkingRoot>/.agent-tmp）里的
+                //    是 Agent 自己的脚手架，不是用户代码，既不值得验证、也不该让上一次验证「过期」；
+                //  • batchAnyWrites 连临时目录也算——侦察预算问的是「这一步到底动没动手」，
+                //    写脚本核对产物同样是在推进，不该被催「你只读不写」。
+                var batchWrites = 0;
+                var batchAnyWrites = 0;
+                var batchVerified = false;
+                for (var i = 0; i < calls.Count && i < toolResults.Count; i++)
+                {
+                    // 成功与否只认 ToolFailure.Judge 的结论（与终端的 ✘ / isError 同一套规则），
+                    // 不让「验证是否通过」再各自解析一遍结果文本。
+                    var resultText = toolResults[i].Result?.ToString();
+                    var verdict = VerifyStaleness.Classify(
+                        calls[i].FunctionName,
+                        VerifyStaleness.ResolveCommand(calls[i].FunctionName, calls[i].Arguments),
+                        ToolFailure.Judge(calls[i], resultText),
+                        // 「未产生变化」的写入不算改过文件（文件一个字节都没动）
+                        resultText);
+                    if (verdict == VerificationVerdict.Write) batchAnyWrites++;
+                    // 临时脚本目录里的脚手架不算「改了用户代码」（失败写已由 Classify 归 None）：
+                    // 与轮末推荐共用同一条判据，避免两处口径漂移。
+                    if (verdict == VerificationVerdict.Write
+                        && !VerifyReminder.CountsAsProjectWrite(
+                            calls[i].FunctionName, failed: false, calls[i].Arguments,
+                            WorkingRoot, _settings.TempDir))
+                        verdict = VerificationVerdict.None;
+
+                    staleWrites = VerifyStaleness.Advance(staleWrites, verdict);
+                    if (verdict == VerificationVerdict.Verified)
+                    {
+                        batchVerified = true;
+                        staleNudged = false;
+                    }
+                    else if (verdict == VerificationVerdict.Write)
+                    {
+                        batchWrites++;
+                    }
+
+                    // 收尾沉淀的另一种触发：成品被写/复制到**项目之外**（交付给用户）。
+                    // 与 present 同义，见 KnowledgeNudge.CountsAsDelivery。
+                    if (!deliveredThisTurn
+                        && KnowledgeNudge.CountsAsDelivery(
+                            verdict == VerificationVerdict.Write, calls[i].FunctionName,
+                            calls[i].Arguments, WorkingRoot, _settings.TempDir))
+                        deliveredThisTurn = true;
+                }
+                // 本批的「未出计划写操作」要按本批是否已 show_intent 判定，不能提前用上一批的状态。
+                var batchWritesWithoutPlan = !batchPlanned && !plannedThisTurn ? batchWrites : 0;
+
+                // 用户在这个工具批里要求「先别动 / 沟通讨论」或取消了确认：本轮到此为止。
+                // 回执只是一段文字，模型完全可以无视——实测会话 20261115-175629 里用户在 clarify
+                // 选「沟通讨论」后又补了一句要求，模型仍继续侦察并改了两处文件。
+                // 检查放在这里（结果已发布、会话已落盘、配对完整）而不是执行中途：
+                // 半路中断会留下没有 tool_result 的调用，下一次请求直接被网关 400 拒绝。
+                if (StopSignal.IsRequested)
+                {
+                    var stopped = StopTurn(step, calls.Count, usageByModelStart);
+                    if (stopped is not null) return stopped;
+                }
+
+                // view_image 读到的图片：工具结果通道只能放文本，图片本体在这里作为一条**注入的多模态
+                // 用户消息**追加到工具结果之后（与执行中用户发图片走同一条通路），下一次模型请求就能
+                // 真正「看到」画面，而不是只收到一句「已附上 N 张」。
+                DeliverPendingImages(turn);
 
                 // 后台任务在工具执行期间完成 → 在下一步模型请求前注入（模型同一步就能看到结果，
                 // 不必等下一轮用户输入；也不会打断当前工具链的配对）。
@@ -742,19 +1283,310 @@ public sealed partial class AgentService
 
                 // 执行中用户发来的消息 → 同样在下一步模型请求前注入当前轮：
                 // 用户看到方向不对可以立刻纠正，模型下一步就按新要求调整，不必等整轮做完。
-                await DrainUserInputsAsync(turn, ct);
+                // 已经叫停时**不取**：那句话正是用户要展开说的内容，留给下一轮作为输入，
+                // 否则它会被埋进一轮已经结束的对话里（模型只在同一条上下文里继续）。
+                if (!StopSignal.IsRequested)
+                    await DrainUserInputsAsync(turn, ct);
 
                 // 步数预算预警：跨过 50% / 80% 时把「还剩多少、该干什么」告诉模型。
                 // 放在工具结果之后（下一轮模型调用前），模型能在同一步看到；只进内存历史，不写会话文件。
-                if (StepBudget.WarningFor(maxToolSteps, stepsBefore, toolSteps) is { } budgetHint)
+                if (StepBudget.WarningFor(maxToolSteps, stepsBefore, toolSteps) is { } budgetHint
+                    && NudgeGate.Fire("step_budget", true))
                 {
-                    _history.Add(InjectedUserMessage(budgetHint));
+                    _history.Add(ReminderMessage(budgetHint));
                     PublishNotice(AgentNoticeLevel.Warning, StepBudget.ConsoleLine(maxToolSteps, toolSteps));
                 }
-                if (StepBudget.VerificationWarningFor(maxVerifySteps, verifyBefore, verifySteps) is { } verifyHint)
+                if (StepBudget.VerificationWarningFor(maxVerifySteps, verifyBefore, verifySteps) is { } verifyHint
+                    && NudgeGate.Fire("step_budget", true))
                 {
-                    _history.Add(InjectedUserMessage(verifyHint));
+                    _history.Add(ReminderMessage(verifyHint));
                     PublishNotice(AgentNoticeLevel.Warning, StepBudget.VerificationConsoleLine(maxVerifySteps, verifySteps));
+                }
+
+                // 验证密度提醒：连续改了几处文件却还没跑过构建/测试 → 分级提醒「改完就验证」。
+                // 与步数预算不同，这里盯的是「改写与验证的比例」，不是剩余预算；验证过一次就清零重新累计。
+                // **计数不按阈值清零**：只在跨窗口（3 / 6 / 9 处）时提醒，越逾期文案越重；
+                // 清零重放会让同一句话每 3 处原样重来一遍（与 ReconBudget 修掉的缺陷同源）。
+                var unverifiedBefore = unverifiedWrites;
+                if (batchVerified) unverifiedWrites = 0;
+                else unverifiedWrites += batchWrites;
+
+                // 验证过期提醒：上一次验证**成功之后**又改了文件 → 那次验证不再代表当前代码，注入一次「重新验证」。
+                // VerifyReminder 在验证过后就把 unverifiedWrites 清零，于是「验证之后再改」这条路径无人看守
+                // （实测会话 20261107-083551：npm run build:prod 成功 51.9s 后又改 Index.vue，只好再跑一次 52.3s）。
+                // 注意判据不是「构建还在跑时改文件」：那次 wait_command 会阻塞到进程结算，改动发生在构建结束 6.8 秒之后。
+                // staleWrites 的推进已在上面按结果判定时一并完成（与密度计数共用一套结论）。
+                var staleHint = VerifyStaleness.HintFor(staleWrites, staleNudged);
+                if (staleHint is not null)
+                {
+                    // 一次性闩锁先置位，再问开关：关掉时若不留闩锁，同一处「验证已过期」会每批
+                    // 工具都重算一次，「本来会提醒几次」的 skip 计数就会随批数膨胀，失去参考价值。
+                    // 置位后 staleHint 仍非空 → 下面的密度提醒保持静默，与原来的优先级一致。
+                    staleNudged = true;
+                    if (NudgeGate.Fire("verify_stale", true))
+                    {
+                        _history.Add(ReminderMessage(staleHint));
+                        PublishNotice(AgentNoticeLevel.Warning, VerifyStaleness.ConsoleLine(staleWrites));
+                        // 「验证过期」已经说清了原因，密度提醒再补一句「还没有验证过」只是重复噪音。
+                        unverifiedWrites = 0;
+                    }
+                }
+
+                if (staleHint is null
+                    && VerifyReminder.HintFor(unverifiedWrites, unverifiedBefore, canVerify) is { } densityHint
+                    && NudgeGate.Fire("verify_density", true))
+                {
+                    _history.Add(ReminderMessage(densityHint));
+                    PublishNotice(AgentNoticeLevel.Warning,
+                        VerifyReminder.ConsoleLine(unverifiedWrites, verificationAvailable: canVerify));
+                }
+                // 越过验证硬阈值（9 处未验证）→ 置一次性标记，下一次模型请求只开放验证类工具。
+                // 与侦察预算同一口径：按 hard 窗口的整数倍触发（9 / 18 / 27…），中间不再逐句重复。
+                // 两种「强制了也白强制」的情形都让步：
+                //  • 本轮只读：验证类工具同样在 ToolPolicy.ReadOnlyBlocked 里，只会得到一张全被拦的表；
+                //  • 这里根本没有可跑的构建/测试/检查（canVerify 为假）：收敛后工具表是空的，
+                //    模型除了干等什么都做不了，而计数不清零，下一批又再强制一次（实测 20261124-161754）。
+                if (!ToolPolicy.TurnReadOnly
+                    && unverifiedWrites / VerifyReminder.HardThreshold > unverifiedBefore / VerifyReminder.HardThreshold)
+                    forceVerify = VerifyReminder.ShouldForceVerify(unverifiedWrites, canVerify);
+
+                // 侦察预算提醒：连续多步只在读代码/查资料、一处文件都没改 → 按窗口分级提醒。
+                // 与验证密度提醒互补：那条盯「改完不验证」，这条盯「只读不写」——
+                // 实测一次真实任务 91 步里有 60 步（66%）是纯侦察，第一次写文件要到第 61 步。
+                // **计数不清零**：清零会让同一句话每 8 步原样重放一遍（实测连说 4 次全被忽略），
+                // 现在只在跨窗口（8 / 16 / 24…）时提醒、文案逐级加重；越过硬阈值则置一次性标记，
+                // 下一次模型请求真的只开放写文件类工具——劝告无效时，让「读不到新东西」成为事实约束。
+                var reconBefore = reconSteps;
+                reconSteps = ReconBudget.Advance(reconSteps, batchAnyWrites, batchVerified);
+                // 只读轮由程序判定（ReadOnlyTask，或用户刚在 show_intent 里选了「只读侦察」），
+                // 直接把这一档提醒与随之而来的工具集收紧一并关掉：
+                // 用户要的就是「看/查/分析」，没有「该落地了」这个终点。每批重新求值。
+                var readOnlyNow = readOnlyTurn || ToolPolicy.TurnReadOnly;
+                // 「该落盘了」这一句还要求**写得了**：写类工具被只读/计划模式挡着时
+                // （<see cref="ToolPolicy.WritesBlocked"/>），催落盘同样是句空话。
+                // 只压这一条——「先出计划」在 /plan 下恰恰是要的，不能一起关掉。
+                var reconHint = readOnlyNow || ToolPolicy.WritesBlocked
+                    ? null
+                    : ReconBudget.HintFor(reconSteps, reconBefore);
+
+                // 侦察阶段也要催计划：只按「改了第二处文件」触发的话，计划要等到第 26 步才出现
+                // （实测 20261106-223346，前 25 步全是只读侦察），那时计划只是事后追认。
+                // 两道闸门：跨 ReconBudget 窗口的那条保留原有节奏；另加一条更早的一次性提醒
+                // （连续 3 批只读侦察），否则第一次催办要等到约第 16 次工具调用。
+                // 三条提醒同一批命中时合成一条消息注入，避免同一轮塞多段系统提示。
+                // 只读轮豁免：这一轮用户要的就是「看/查/分析」，出计划与落地改动手反而不对
+                // （见 ReadOnlyTask）。只免「先出计划」这一类，侦察预算的**强制**档也一并让开——
+                // 否则到 16 / 24 步会禁用读类工具、再只开放写工具，把只读任务彻底堵死。
+                var reconPlanHint = readOnlyNow ? null
+                    : IntentNudge.ReconHintFor(plannedThisTurn, intentNudged, reconSteps, reconBefore)
+                      ?? IntentNudge.EarlyReconHintFor(plannedThisTurn, intentNudged, reconSteps);
+                // 两条各自过开关：只关其中一条时，另一条的文案仍要照常注入
+                // （早先按「有 planHint 就只判 intent_recon」合并，关掉 recon 也压不住侦察预算那段）。
+                var reconAllowed = reconHint is not null && NudgeGate.Fire("recon", true);
+                var planAllowed = reconPlanHint is not null && NudgeGate.Fire("intent_recon", true);
+                // 闩锁先置位：侦察期已经催过计划，后面「改到第二处文件」那条通用提醒就不必再说一遍
+                // ——即便 intent_recon 被关掉也一样，否则关掉一条等于把等价的话换个人来继续说。
+                if (reconPlanHint is not null) intentNudged = true;
+                if (reconAllowed || planAllowed)
+                {
+                    var combined = reconAllowed && planAllowed
+                        ? reconHint! + "\n\n" + reconPlanHint!
+                        : (reconAllowed ? reconHint! : reconPlanHint!);
+                    _history.Add(ReminderMessage(combined));
+                    if (planAllowed)
+                    {
+                        var earlyOnly = reconSteps < ReconBudget.StepThreshold;
+                        PublishNotice(AgentNoticeLevel.Warning,
+                            earlyOnly ? IntentNudge.EarlyReconConsoleLine() : IntentNudge.ReconConsoleLine());
+                    }
+                    else
+                    {
+                        PublishNotice(AgentNoticeLevel.Warning, ReconBudget.ConsoleLine(reconSteps));
+                    }
+                }
+                // 越过硬阈值（24 步）→ 只写强制；否则第 2 次提醒（16 步）起每跨一个窗口
+                // 收紧一轮纯读类工具。两个标记互斥：只写轮本身就不含读类工具，
+                // 同时置位只会让其中的「只写」被无谓推迟一轮。
+                // 只读轮两者都不做：禁用读类工具会让模型读不到任何东西，只开放写工具则是在
+                // 逼它改一个用户根本没让改的项目——两者都会把「看一眼」变成「动一遍」。
+                // 写成 `!readOnlyNow &&` 而不是先判只读再 else-if：两个分支的条件互相独立，
+                // 合并成一个条件后不存在「第一个分支空转」的读法，改动时不容易误删。
+                // 「只写」还要写得了：写类工具被策略挡着时（WritesBlocked）只写轮是空表，
+                // 只压这一支；禁读那一支与写权限无关，只读轮才需要一起让开。
+                if (!readOnlyNow
+                    && !ToolPolicy.WritesBlocked
+                    && reconSteps / ReconBudget.HardThreshold > reconBefore / ReconBudget.HardThreshold)
+                {
+                    forceReconWrite = true;
+                    forceReconReads = false;
+                }
+                else if (!readOnlyNow
+                         && reconSteps / ReconBudget.StepThreshold > reconBefore / ReconBudget.StepThreshold
+                         && ReconBudget.ShouldRestrictReads(reconSteps))
+                {
+                    forceReconReads = true;
+                }
+
+                // 收尾沉淀提醒：本轮声明了交付物却一次 note_knowledge 都没调用 → 提醒记一条经验。
+                // 与上面两条互补：那两条盯「只读不写」「改完不验证」，这条盯「做完就散、经验不留」——
+                // 实测一次真实任务改了 7 个文件、note_knowledge 0 次，摸索出的做法全部随会话蒸发。
+                // 只在 present 之后提醒一次，本轮记过知识就不再打扰（同批同时出现时也不提醒）。
+                presentedThisTurn |= batchPresented;
+                // deliveredThisTurn 在上一段按**结果**累计（写/复制到项目之外）；
+                // 两者都是「这轮真的把成品给了用户」，对沉淀提醒而言同义。
+                var delivered = presentedThisTurn || deliveredThisTurn;
+                knowledgeNotedThisTurn |= batchNoted;
+                if (KnowledgeNudge.ShouldHint(delivered, knowledgeNotedThisTurn, knowledgeNudged))
+                {
+                    // 闩锁先置位：关闭时若每批都重算，skip 计数会随批数膨胀，失去参考价值。
+                    knowledgeNudged = true;
+                    if (NudgeGate.Fire("knowledge", true))
+                    {
+                        _history.Add(ReminderMessage(KnowledgeNudge.Format(presentedThisTurn)));
+                        PublishNotice(AgentNoticeLevel.Info, KnowledgeNudge.ConsoleLine(presentedThisTurn));
+                    }
+                }
+
+                // 计划优先提醒：本轮还没 show_intent 就连续改到第二处文件 → 注入一次「先补计划再继续」。
+                // 与上面几条互补：那几条盯「只读不写」「改完不验证」「做完不沉淀」，这条盯**动手顺序**——
+                // 实测会话 20261106-195203：模型按产物（页面/接口/弹窗）拆了 7 个待办就直接开写，
+                // 全程没问「这条时间驱动的规则由谁执行」，最后交付了一个只在查询时算、永远不会自动发生的功能，
+                // 页面文案还写着「自动进入公海」。根因不是工具缺失，而是**没先出计划就直接改**。
+                plannedThisTurn |= batchPlanned;
+                if (!plannedThisTurn) writesWithoutPlan += batchWritesWithoutPlan;
+
+                // 结论已拍板却没摆进计划（见 DecisionNudge）：用户已经通过 clarify / ask_questions
+                // 回答了方案级问题（要不要做定时任务 / 后台服务 / 只做查询时计算），模型却直接开写——
+                // 此时跑偏的代价不是「计划晚了一点」，而是「按用户否掉的方案把功能做完」
+                // （实测会话 20261112-083427：交付了用户明确否掉的 BackgroundService）。
+                // 它比下面那条通用提醒更早（第一处写操作，不是第二处），且命中后把通用提醒一并置位，
+                // 避免同一轮里两句话接着说。
+                // 闩锁一律**先置位再问开关**：关掉提醒不等于「这件事没发生过」，否则相邻提醒会在
+                // 同一轮里接着响（decision 关掉 → intent 立刻补一句同样的话），关掉的收益就没了。
+                if (DecisionNudge.HintFor(Decisions.Items, plannedThisTurn, writesWithoutPlan, decisionNudged)
+                    is { } decisionHint)
+                {
+                    decisionNudged = true;
+                    // 「同一件事已被通用提醒接管」的闩锁也先置位：若放在 Fire 里，关掉 decision 时
+                    // 下一行 IntentNudge 会把等价的话立刻说一遍，用户关掉的收益就是零。
+                    intentNudged = true;
+                    writesWithoutPlan = 0;
+                    if (NudgeGate.Fire("decision", true))
+                    {
+                        _history.Add(ReminderMessage(decisionHint));
+                        PublishNotice(AgentNoticeLevel.Warning,
+                            DecisionNudge.ConsoleLine(DecisionNudge.PickPlanLevel(Decisions.Items).Count));
+                    }
+                }
+
+                if (IntentNudge.HintFor(plannedThisTurn, writesWithoutPlan, intentNudged) is { } planHint)
+                {
+                    intentNudged = true;
+                    if (NudgeGate.Fire("intent", true))
+                    {
+                        _history.Add(ReminderMessage(planHint));
+                        PublishNotice(AgentNoticeLevel.Warning, IntentNudge.ConsoleLine());
+                        writesWithoutPlan = 0;
+                    }
+                }
+
+                // 重复展示闸门：本轮已经 show_intent 过、又调了一次 → 注入一次「修订写正文，不要再调」。
+                // 与上面三条的分工：那三条全部以 plannedThisTurn 为前置条件，只在「还没展示」时说话；
+                // 第一次 show_intent 一出现就整轮沉默，因此第二次调用此前完全无人看守。
+                if (IntentNudge.RepeatHintFor(intentShownCount, intentRepeatNudged) is { } repeatHint)
+                {
+                    // 闩锁先置位：关闭时若每批都重算一次，「本来会提醒几次」的 skip 计数会随批数膨胀。
+                    intentRepeatNudged = true;
+                    if (NudgeGate.Fire("intent_repeat", true))
+                    {
+                        _history.Add(ReminderMessage(repeatHint));
+                        PublishNotice(AgentNoticeLevel.Warning, IntentNudge.RepeatConsoleLine());
+                    }
+                }
+
+                // 长轮次闸门（按步数）：本轮已推进 20 步仍没见过 show_intent → 提醒一次。
+                // 与上面几条互补：`HintFor` 数项目文件写入、两条侦查闸门数连续只读批，
+                // 而「读几页 → 写个临时脚本 → 再读几页」这种推进在 .agent-tmp 里落地——
+                // 侦察计数被写脚本清零、项目写入计数不动，三条全哑（实测会话 20261204-151645：
+                // 77 步 / 83 次调用，0 次 show_intent）。这里只看整轮累计步数，与用什么工具无关。
+                // stepsSinceTodoUpdate 追的是「清单建好后多久没刷新」，作用相反，别混用。
+                var longTurnHint = readOnlyNow
+                    ? null
+                    : IntentNudge.LongTurnHintFor(plannedThisTurn, intentLongNudged, toolSteps);
+                if (longTurnHint is not null)
+                {
+                    // 闩锁先置位（与相邻几条同一取舍）：关掉提醒不等于「这件事没发生过」，
+                    // 否则关掉之后通用提醒会在下一批接着补一句同样的话。
+                    intentLongNudged = true;
+                    intentNudged = true;
+                    if (NudgeGate.Fire("intent_long", true))
+                    {
+                        _history.Add(ReminderMessage(longTurnHint));
+                        PublishNotice(AgentNoticeLevel.Warning, IntentNudge.LongTurnConsoleLine(toolSteps));
+                    }
+                }
+
+                // 任务清单提醒：本轮还没 todo_write 就连续改到第三处文件 → 注入一次「先列清单再继续」。
+                // 与上面几条互补：那几条盯「只读不写」「改完不验证」「做完不沉淀」「动手顺序」，
+                // 这条盯**进度可见性**——实测真实任务改了 5 个文件、跑了一次 show_intent 与 note_knowledge，
+                // 却一次 todo_write 都没有，用户全程看不到「做到第几步、还剩什么」。
+                // 提醒只在改动确实成规模时触发，一次小修不会被要求列清单。
+                //
+                // 判断口径是「**本批之前**是否已建清单」，不是「本轮是否已建」——这一处曾经让整条提醒
+                // 彻底哑炮：实测会话 20261107-083551 直到第 23 步才第一次 todo_write，而它和第三次写文件
+                // 出现在**同一条 assistant 消息**里。旧写法先 `todoWrittenThisTurn |= batchTodoWritten`
+                // 再累加，同一批里清单先落地、计数永远到不了阈值，而 todoWrittenThisTurn 是一轮单向闩锁，
+                // 于是整场会话「建立任务清单」的一次提醒都没发出去（事后 grep 标记片段命中 0 次）。
+                // 可清单比活来得晚恰恰是最该提醒的情况：那条 todo_write 建表时第 1 项已经是 [x]、
+                // 第 2 项已经是 [~]，属于把做完的事回填成「计划」，用户在 77% 的过程里看不到任何进度。
+                var todoWrittenBeforeBatch = todoWrittenThisTurn;
+                todoWrittenThisTurn |= batchTodoWritten;
+                if (!todoWrittenBeforeBatch) writesWithoutTodo += batchWrites;
+                if (TodoNudge.HintFor(todoWrittenBeforeBatch, writesWithoutTodo, todoNudged) is { } todoHint)
+                {
+                    todoNudged = true;
+                    if (NudgeGate.Fire("todo", true))
+                    {
+                        _history.Add(ReminderMessage(todoHint));
+                        PublishNotice(AgentNoticeLevel.Warning, TodoNudge.ConsoleLine(writesWithoutTodo));
+                        writesWithoutTodo = 0;
+                    }
+                }
+
+                // 清单滞后提醒：清单已经建好，但连续 8 步工具调用都没再更新过一次 → 中区面板上的
+                // 「当前步骤」已经停在旧状态，用户看到的进度和实际动作脱节。上一条提醒只管「还没建清单」，
+                // 建好之后整轮沉默，于是这条停滞可以一直持续到下一次用户插话。
+                //
+                // 计的是**全部工具步数**（读文件、跑构建同样让面板离实际进度更远），
+                // 而 todo_write 本批出现即清零——那一步刚把清单刷到最新，没必要立刻再催一次。
+                // 写过清单 = 开一个新的「陈旧片段」：计数与闩锁一起清，长任务里第二次滞后还能再提醒一次。
+                if (batchTodoWritten) { stepsSinceTodoUpdate = 0; todoStaleNudged = false; }
+                else stepsSinceTodoUpdate += calls.Count;
+                var todoItems = Todos?.Items;
+                var todoHasList = todoItems is { Count: > 0 };
+                var todoHasInProgress = todoItems?.Any(t => TodoPlugin.NormalizeStatus(t.Status) == "in_progress") == true;
+                // 推断能否替模型推进面板：本轮任一工具目标（文件名主干 / 动作词）命中某条未完成项
+                // 就算命中。命中过就整轮沉默——面板已经跟着实际动作走了，再催就是重复劳动。
+                if (!todoInferenceMatched && todoHasList)
+                {
+                    foreach (var call in calls)
+                        if (TaskPanel.InferCurrentIndex(todoItems, TaskPanel.Keywords(FormatCallTarget(call))) >= 0)
+                        {
+                            todoInferenceMatched = true;
+                            break;
+                        }
+                }
+                if (!todoInferenceMatched
+                    && TodoNudge.StaleHintFor(todoHasList, StatusQueryNudge.HasUnfinished(todoItems),
+                        todoHasInProgress, stepsSinceTodoUpdate, todoStaleNudged) is { } todoStaleHint)
+                {
+                    // 闩锁先置位：关闭时若每批都重算，skip 计数会随批数膨胀（与 intent_repeat 同理）。
+                    todoStaleNudged = true;
+                    if (NudgeGate.Fire("todo_stale", true))
+                    {
+                        _history.Add(ReminderMessage(todoStaleHint));
+                        PublishNotice(AgentNoticeLevel.Warning, TodoNudge.StaleConsoleLine(stepsSinceTodoUpdate));
+                    }
                 }
 
                 // [工具循环内自动压缩] 原先只在**轮首**检查一次阈值，但一轮最多 50 步工具调用，
@@ -762,12 +1594,56 @@ public sealed partial class AgentService
                 // 结果就是长任务跑到中途直接撞上网关的 context_length_exceeded（400），整轮失败——
                 // 这正是「明明还能做，却突然报错」的典型原因。
                 // 这里在下一次模型调用前再检查一次；中途压缩只保留当前这一步的调用链，迅速腾空窗口。
-                if (_settings.MaxContextTokens > 0
-                    && midTurnCompactions < MaxMidTurnCompactions
-                    && EstimateHistoryTokens() > _settings.MaxContextTokens)
+                // 阈值与轮首那处共用 AutoCompactRatio（提前量触发），不要改回 100%——
+                // 两处比例不一致时，一处放宽、另一处仍卡着，提前量就不会生效。
+                if (_settings.MaxContextTokens > 0)
                 {
-                    if (await CompactHistoryAsync(ct, midTurn: true))
-                        midTurnCompactions++;
+                    var midTurnEstimate = EstimateContextTokens();
+                    var midTurnAction = PlanMidTurnCompaction(midTurnCompactions, MaxMidTurnCompactions,
+                        summaryFailureStreak, midTurnEstimate, _settings.MaxContextTokens);
+                    var dropOldest = midTurnAction == MidTurnCompactionAction.DropOldest;
+                    if (midTurnAction is MidTurnCompactionAction.Compact or MidTurnCompactionAction.StructuralOnly)
+                    {
+                        // 额度是给「摘要请求」设的：成功、失败都算一次（失败不计数时，每步都会重发一次
+                        // 几分钟的请求）；结构性折叠不发任何请求，不占额度。
+                        var structuralOnly = midTurnAction == MidTurnCompactionAction.StructuralOnly;
+                        var compaction = await CompactHistoryAsync(ct, midTurn: true, allowModelSummary: !structuralOnly);
+                        if (ShouldCountMidTurnCompaction(compaction))
+                            midTurnCompactions++;
+                        summaryFailureStreak = NextSummaryFailureStreak(summaryFailureStreak, compaction);
+                        if (summaryFailureStreak >= MaxMidTurnSummaryFailures && !summaryBackoffNotified)
+                        {
+                            summaryBackoffNotified = true;
+                            PublishNotice(AgentNoticeLevel.Warning,
+                                $"~ 压缩摘要请求已连续失败 {summaryFailureStreak} 次，本轮剩余步骤只做结构性折叠，不再请求模型摘要");
+                        }
+                        // 退避中连结构性折叠都折不动（无安全裁剪点 / 净收益为负）：直接丢最旧消息，
+                        // 不能放任估算继续涨——此时不会再有摘要请求替它兜底。
+                        dropOldest = structuralOnly && !compaction.Compacted;
+                    }
+                    if (dropOldest)
+                    {
+                        // 次数用尽却仍超阈值：此前这条分支**完全静默**——既不压缩也不丢弃，
+                        // 用量于是一路涨到上限之外（实测从第 63 步的 48.6k 涨到第 102 步的 154k）。
+                        // 压缩上限刻意不调高（每压一次都是一次完整摘要请求），改为在这里兜底：
+                        // 丢弃最旧消息腾窗口，并至少告诉用户一次，否则用户只会看到「突然撞上窗口报错」。
+                        // 每步都再试一次丢弃是幂等的：历史已经很少时 DropOldestForOverflow 返回 0。
+                        var dropped = DropOldestForOverflow(_history);
+                        if (dropped > 0) FilePlugin.InvalidateReadCache();
+                        if (!midTurnCapNotified)
+                        {
+                            midTurnCapNotified = true;
+                            var why = midTurnAction == MidTurnCompactionAction.DropOldest
+                                ? $"工具循环中途压缩已用尽 {MaxMidTurnCompactions} 次"
+                                : "压缩摘要请求退避中、结构性折叠也腾不出空间";
+                            PublishNotice(AgentNoticeLevel.Warning, dropped > 0
+                                ? $"~ {why}，上下文仍在增长，已丢弃最旧的 {dropped} 条消息腾出窗口"
+                                : $"~ {why}，上下文仍在增长，但已无更早的消息可丢弃，下一步请求可能仍然超窗");
+                            DebugLog.Write(DebugLog.Category.Context,
+                                $"中途压缩达到上限 {midTurnCompactions}/{MaxMidTurnCompactions}"
+                                + $" 估算={midTurnEstimate}/{_settings.MaxContextTokens} 丢弃={dropped} 条消息");
+                        }
+                    }
                 }
 
                 // [会话事件] 本步以工具执行结束（调用次数即模型这一轮请求的工具数）。
@@ -786,6 +1662,14 @@ public sealed partial class AgentService
         }
         finally
         {
+            // 任务级提醒闩锁留给下一轮（是否沿用由下一轮开始时的清单状态决定）。
+            _taskNudgeState = new TaskNudgeState(plannedThisTurn, todoWrittenThisTurn, intentNudged, decisionNudged);
+            // 提醒命中差分落盘：NudgeGate 是进程级累计，这里取「本轮增量」写一条 role:"nudge"。
+            // 统计必须跨会话才有意义——单个会话里每条提醒最多响一两次，看不出趋势。
+            PersistNudgeHits();
+            // 轮内延迟的系统提示刷新（任务清单/已确认决策）在这里统一落地；
+            // 必须在复位「忙」标记之前——轮内重建的分节变化只记调试日志，不在轮末往终端补一行。
+            FlushDeferredSystemPrompt();
             // 复位「忙」标记；轮末仍在队列里的通知交给空闲出口（Program 写回输入通道开新一轮）。
             Interlocked.Exchange(ref _inTurn, 0);
             FlushPendingJobNotifications();
@@ -801,12 +1685,48 @@ public sealed partial class AgentService
     /// </summary>
     private void PublishNotice(AgentNoticeLevel level, string text)
     {
-        Console.WriteLine(TerminalStyle.ForLevel(level, text));
+        // 过程提示自成一段：与正文/工具行/盒子之间空一行，连续几条提示之间贴紧。
+        OutputRhythm.Begin(BlockKind.Notice);
+        // 长提示按终端显示宽度主动折行（续行补两列，正文仍从第 3 列开始）。
+        // 交给终端硬折的话，中文长句会在第 0 列继续排，看起来像另一段话，与上一条提示糊在一起。
+        var line = Console.IsOutputRedirected
+            ? text
+            : CommandOutput.Wrap(text, Math.Max(20, TerminalUi.SafeWindowWidth() - 1));
+        Console.WriteLine(TerminalStyle.ForLevel(level, line));
         Events.Publish(new NoticeEvent(level, text));
     }
 
     /// <summary>
-    /// 把工具参数转成普通字典（事件流可序列化，不直接带 <see cref="KernelArguments"/> 的元数据）。
+    /// 本轮各提醒的命中次数（进程内累计的快照），轮末取差分写进会话文件。
+    /// 与 <see cref="PersistTurnUsage"/> 同一套差分口径：只写增量，续聊/多轮不会重复累计。
+    /// </summary>
+    private IReadOnlyDictionary<string, int> _nudgeHitsAtTurnStart =
+        new Dictionary<string, int>(StringComparer.Ordinal);
+
+    /// <summary>轮首拍一次提醒命中快照（与 <see cref="_nudgeHitsAtTurnStart"/> 配对）。</summary>
+    private void SnapshotNudgeHits() => _nudgeHitsAtTurnStart = NudgeGate.Snapshot();
+
+    /// <summary>
+    /// 把本轮新增的提醒命中写进会话文件（<c>role:"nudge"</c>，一轮一条）。
+    /// 没有命中就不写——空记录会让 <c>/stats</c> 的会话数虚高。
+    /// </summary>
+    private void PersistNudgeHits()
+    {
+        var now = NudgeGate.Snapshot();
+        Dictionary<string, int>? delta = null;
+        foreach (var (id, count) in now)
+        {
+            _nudgeHitsAtTurnStart.TryGetValue(id, out var before);
+            if (count > before) (delta ??= new(StringComparer.Ordinal))[id] = count - before;
+        }
+        // 基线无论如何都推进：NudgeGate.Reset() 会把计数清零，此时若不推进，
+        // 下一轮的差分会把清零前的旧值当成基数，命中会被漏记。
+        _nudgeHitsAtTurnStart = now;
+        if (delta is not null) _sessions.AppendNudgeHits(delta);
+    }
+
+    /// <summary>
+    /// 把工具参数转成普通字典（事件流可序列化，不直接带 <see cref="ToolArguments"/> 的元数据）。
     /// 无参数返回 null，<see cref="ToolStartedEvent.Arguments"/> 的语义即「没有参数」。
     /// </summary>
     private static IReadOnlyDictionary<string, object?>? ArgumentMap(FunctionCallContent call)
@@ -826,7 +1746,7 @@ public sealed partial class AgentService
     /// </summary>
     private void PersistTurnUsage(IReadOnlyDictionary<string, TokenUsage> startOfTurn)
     {
-        foreach (var (model, end) in _modelAwareChat.Usage.ByModel)
+        foreach (var (model, end) in _chat.Usage.ByModel)
         {
             startOfTurn.TryGetValue(model, out var before);
             var delta = end - before;
@@ -843,21 +1763,44 @@ public sealed partial class AgentService
     /// 保证终端输出不互相覆盖、确认框不会和并发输入抢 stdin。
     /// 结果按模型给出的**原始顺序**写回历史与会话文件，「工具调用 ↔ 工具结果」的配对不会乱。
     /// </summary>
-    private async Task ExecuteToolCallsAsync(IReadOnlyList<FunctionCallContent> calls, CancellationToken ct)
+    private async Task ExecuteToolCallsAsync(
+        IReadOnlyList<FunctionCallContent> calls, CancellationToken ct,
+        IReadOnlySet<string>? offered = null)
     {
+        // 一整批工具调用算一段：批前与正文/盒子/提示之间空一行，批内各行贴紧。
+        // separateSame：连续两批工具之间也空一行——长任务里一屏几十批读取连排是一堵墙，
+        // 用户反馈「行距加大没生效」正是这个场景（会话 20261111-201859 一轮 118 步）。
+        OutputRhythm.Begin(BlockKind.Tool, separateSame: true);
         var names = calls.Select(c => c.FunctionName).ToList();
-        // 记录本轮用过的工具（轮末推荐下一步：有没有跑过构建/测试、改没改文件）
-        foreach (var n in names)
-            if (!string.IsNullOrEmpty(n)) _turnToolNames.Add(n);
         foreach (var group in PartitionToolCalls(names))
         {
             ct.ThrowIfCancellationRequested();
 
+            // 同一批里前一个工具已经被叫停（例如 clarify 与 write_file 一起被请求）：
+            // 后面的调用一律不执行，但必须补齐占位结果——缺 tool_result 会让历史配对断开。
+            if (StopSignal.IsRequested)
+            {
+                foreach (var index in group)
+                    SkipToolCall(calls[index]);
+                continue;
+            }
+
             if (group.Count == 1)
-                await ExecuteToolCallAsync(calls[group[0]], ct);
+                await ExecuteToolCallAsync(calls[group[0]], ct, offered);
             else
-                await ExecuteParallelBatchAsync([.. group.Select(i => calls[i])], ct);
+                await ExecuteParallelBatchAsync([.. group.Select(i => calls[i])], ct, offered);
         }
+    }
+
+    /// <summary>
+    /// 本轮已被叫停时，把还没执行完的调用记为「未执行」并写回历史/会话。
+    /// 写回而不只是丢弃：模型下一轮仍会看到自己的调用，但不至于因为配对缺失被网关拒绝。
+    /// 结果事件不在这里发——调用方随后会从历史增量统一发布，两处都发会重复。
+    /// </summary>
+    private void SkipToolCall(FunctionCallContent call)
+    {
+        MarkToolError(call);   // 让随后统一发布的结果事件带 isError
+        PersistToolResult(call, StopSignal.SkipResult, isError: true);
     }
 
     /// <summary>
@@ -919,15 +1862,151 @@ public sealed partial class AgentService
            && !text.Contains('=') && !text.Contains('"') && !text.Contains('“') && !text.Contains('(');
 
     /// <summary>
-    /// 工具开始行：<c>&gt; 写入文件 "a.txt"</c>。
-    /// 前缀固定 2 列纯 ASCII（<c>&gt; </c>）：中文终端会把 ⚙/⏳ 按双列、✔/✘ 按单列渲染，
+    /// 工具开始行：<c>o 写入文件 "a.txt"</c>。
+    /// 前缀固定 2 列纯 ASCII（<c>o </c> = 进行中）：中文终端会把 ⚙/⏳ 按双列、✔/✘ 按单列渲染，
     /// 混用符号会让动作文本逐行错开；ASCII 前缀在任何字体下都对齐，且整行从第 0 列起排。
     /// 标记青色、动词加粗、目标保持默认色。
+    /// <para>
+    /// 早先用 <c>&gt; </c>：那一列与用户输入的 <c>&gt; 内容</c> 撞在一起，模型的动作和用户说的话
+    /// 看起来是同一个东西。改 <c>o </c> 后整条状态线读起来是 <c>o 开始 → v 完成 / x 失败</c>，
+    /// <c>&gt; </c> 只留给用户（见 <see cref="TerminalStyle.UserInput"/>）。
+    /// </para>
     /// </summary>
     internal static string FormatToolStart(string action, string? detail, bool color = false)
     {
-        var head = color ? TerminalStyle.Accent("> ") + TerminalStyle.BoldText(action) : $"> {action}";
+        var head = color ? TerminalStyle.Accent(CommandOutput.RunningMark) + TerminalStyle.BoldText(action) : $"{CommandOutput.RunningMark}{action}";
         return string.IsNullOrWhiteSpace(detail) ? head : $"{head} {detail}";
+    }
+
+    /// <summary>
+    /// 把一条工具行按终端宽度折行，续行缩进 2 列（与状态槽同宽）——
+    /// 长路径 / 长命令在窄窗口里会折行，不缩进的话续行掉回第 0 列，
+    /// 与下面的完成行、上面的正文全都不在一条左边界上，看着像断掉的碎片。
+    ///
+    /// 折行在**纯文本**上做：在带 ANSI 的字符串里按显示宽度切会把转义序列切开，整行颜色就乱了。
+    /// 因此先拼纯文本 → 切行 → 再给首行上色、续行用暗灰。纯函数，E2E 直接断言。
+    /// </summary>
+    internal static List<string> WrapToolLine(string action, string? detail, int width, bool color = false)
+    {
+        var plain = string.IsNullOrWhiteSpace(detail)
+            ? CommandOutput.RunningMark + action
+            : $"{CommandOutput.RunningMark}{action} {detail}";
+        var pieces = new List<string>();
+        if (width <= 0 || TerminalUi.DisplayWidth(plain) <= width)
+        {
+            pieces.Add(plain);
+        }
+        else
+        {
+            const string indent = "  ";
+            var first = true;
+            var rest = plain;
+            while (rest.Length > 0)
+            {
+                var budget = first ? width : Math.Max(1, width - indent.Length);
+                var take = TakeWidth(rest, budget);
+                if (take <= 0) take = 1;
+                var piece = rest[..take].TrimEnd();
+                rest = rest[take..].TrimStart();
+                pieces.Add(first ? piece : indent + piece);
+                first = false;
+            }
+        }
+
+        if (!color) return pieces;
+        var lines = new List<string>(pieces.Count);
+        for (var i = 0; i < pieces.Count; i++)
+        {
+            if (i == 0)
+            {
+                // 首行保留「标记青色 + 动作加粗」，与单行版本逐字一致
+                var head = TerminalStyle.Accent(CommandOutput.RunningMark) + TerminalStyle.BoldText(action);
+                lines.Add(string.IsNullOrWhiteSpace(detail) ? head : $"{head} {detail}");
+            }
+            else
+            {
+                // 续行：缩进 + 暗灰，视觉上从属于上一行，不再抢注意力
+                lines.Add(TerminalStyle.Muted(pieces[i]));
+            }
+        }
+        return lines;
+    }
+
+    /// <summary>工具行的折行宽度：交互终端取窗口宽度留 1 列余量；管道/CI 不折行（返回 0）。</summary>
+    private static int WrapWidth()
+        => Console.IsOutputRedirected ? 0 : Math.Max(20, TerminalUi.SafeWindowWidth() - 1);
+
+    /// <summary>
+    /// 并行批次的开始块：<c>* 并行执行 N 个工具</c> 标题 + 每个调用一行 <c>  - 读取文件 "a.cs"</c>。
+    ///
+    /// 为什么不再逐个打印 <c>o 读取文件 …</c> 开始行：并行时全部开始行先刷出来、完成行全部堆在
+    /// 后面，5 条 <c>v 读取文件</c> 长得一模一样，谁对应哪个文件完全看不出来（串行没有这个问题，
+    /// 完成行紧贴在它自己的开始行下面）。收成一组缩进树后，清单只出现一次，完成行也只需要一条
+    /// 总结——并行批次里唯一有意义的耗时是整批的，单个读取各 0.3s 没有信息量。
+    ///
+    /// 长路径按显示宽度折行，续行缩进到正文列（4 列），与「我理解的任务」同一套规则。
+    /// 纯函数：<paramref name="width"/> &lt;= 0 时不折行（管道/CI）。
+    /// </summary>
+    internal static List<string> FormatParallelStart(
+        IReadOnlyList<(string Action, string Detail)> items, int width)
+    {
+        var lines = new List<string> { CommandOutput.Head($"并行执行 {items.Count} 个工具") };
+        foreach (var (action, detail) in items)
+        {
+            var text = string.IsNullOrWhiteSpace(detail) ? action : $"{action} {detail}";
+            var budget = width <= 0 ? 0 : Math.Max(8, width - 4);
+            var pieces = budget > 0 ? IntentionPlugin.WrapToWidth(text, budget) : new List<string> { text };
+            for (var i = 0; i < pieces.Count; i++)
+                lines.Add((i == 0 ? "  - " : "    ") + pieces[i]);
+        }
+        return lines;
+    }
+
+    /// <summary>
+    /// 并行批次的总结行：<c>v 并行执行 5 个工具 · 0.4s</c>；有失败时用 <c>! </c> 并附成功/失败计数。
+    /// 耗时总是显示（并行批次通常 &gt; 1s，且这是整批唯一的耗时数字）。
+    /// </summary>
+    internal static string FormatParallelDone(int count, TimeSpan elapsed, int failed, bool color = false)
+    {
+        var body = $"并行执行 {count} 个工具{ElapsedSuffix(elapsed, always: true)}";
+        if (failed > 0) body += $"（{count - failed} 成功 {failed} 失败）";
+        if (!color) return (failed > 0 ? CommandOutput.WarningMark : CommandOutput.SuccessMark) + body;
+        return failed > 0
+            ? TerminalStyle.Warning(CommandOutput.WarningMark) + body
+            : TerminalStyle.Success(CommandOutput.SuccessMark) + body;
+    }
+
+    /// <summary>
+    /// 并行批次里单个失败项的明细行：<c>X 读取文件 "a.cs" — 文件不存在</c>。
+    /// 总结行只说「几个失败」，点名到具体文件才知道该去看哪个。
+    /// </summary>
+    internal static string FormatParallelFailure(string action, string? detail, string? text, bool color = false)
+    {
+        var reason = ToolFailure.Summary(text);
+        const string prefix = "调用失败: ";
+        if (reason.StartsWith(prefix, StringComparison.Ordinal)) reason = reason[prefix.Length..];
+
+        var label = string.IsNullOrWhiteSpace(detail) ? action : $"{action} {detail}";
+        var body = $"{label} — {reason}";
+        return color ? TerminalStyle.Failure(CommandOutput.FailureMark) + body : CommandOutput.FailureMark + body;
+    }
+
+    /// <summary>从 <paramref name="text"/> 开头取不超过 <paramref name="width"/> 显示列的最大字符数（不切开代理对）。</summary>
+    private static int TakeWidth(string text, int width)
+    {
+        var used = 0;
+        var i = 0;
+        while (i < text.Length)
+        {
+            var step = char.IsHighSurrogate(text[i]) && i + 1 < text.Length ? 2 : 1;
+            var w = 0;
+            for (var k = 0; k < step; k++)
+                w += TerminalUi.IsWide(text[i + k]) ? 2 : 1;
+            if (used + w > width) break;
+            used += w;
+            i += step;
+        }
+        return i;
     }
 
     /// <summary>标签里是否含中文（决定完成行用「读取文件 · 1.2s」还是「write_file 完成 · 1.2s」）。</summary>
@@ -938,19 +2017,26 @@ public sealed partial class AgentService
         return false;
     }
 
-    /// <summary>思考计时行的前缀（青色 &gt;），供 LiveElapsed 与静态分支共用。</summary>
-    private static string ThinkingPrefix() => TerminalStyle.Accent("> ") + "思考中 ";
+    /// <summary>思考计时行的前缀（青色 o = 进行中），供 LiveElapsed 与静态分支共用。</summary>
+    private static string ThinkingPrefix() => TerminalStyle.Accent(CommandOutput.RunningMark) + "思考中 ";
 
-    /// <summary>思考结束行：绿色 + +「思考完成 · 耗时」。</summary>
+    /// <summary>
+    /// 等待明细：模型请求进行中队列里又有用户消息时，在计时行尾部补一句「已收到」。
+    /// 只 peek 不取，消息仍由 <see cref="DrainUserInputsAsync"/> 在下一步注入。
+    /// </summary>
+    private string? QueuedInputDetail()
+        => HasPendingUserInput?.Invoke() == true ? QueuedInputWaitingNote : null;
+
+    /// <summary>思考结束行：绿色 <c>V</c> +「思考完成 · 耗时」。</summary>
     private static string ThinkingDoneLine(TimeSpan elapsed)
-        => TerminalStyle.Success("+ ") + "思考完成 · " + TerminalStyle.Muted(FormatElapsed(elapsed));
+        => TerminalStyle.Success(CommandOutput.SuccessMark) + "思考完成 · " + TerminalStyle.Muted(FormatElapsed(elapsed));
 
     /// <summary>
     /// 修正本轮工具调用的插件名（<see cref="ToolNameResolver"/>），并就地改写
     /// <paramref name="response"/> 的调用项，使历史 / 会话 / 终端看到同一个名字。
     ///
     /// 背景：模型偶尔把插件名写错（实测 <c>CommandPlugin.read_file</c>、<c>CommandPlugin.grep</c>、
-    /// <c>FileSystemPlugin.run_command</c>），函数本身存在、只是挂在别的插件下；SK 不会自己回退，
+    /// <c>FileSystemPlugin.run_command</c>），函数本身存在、只是挂在别的插件下；工具表不会自己回退，
     /// 直接抛「The plugin collection does not contain a plugin and/or function…」，这次调用白丢、
     /// 模型还得再跑一轮重发。
     ///
@@ -963,7 +2049,7 @@ public sealed partial class AgentService
         if (calls.Count == 0) return calls;
 
         // 每轮重建：MCP 服务器可在会话中热增删
-        var catalog = ToolNameResolver.Catalog(_kernel);
+        var catalog = ToolNameResolver.Catalog(_tools);
         var effective = new List<FunctionCallContent>(calls.Count);
 
         foreach (var call in calls)
@@ -983,9 +2069,14 @@ public sealed partial class AgentService
             {
                 ToolNameResolver.ReplaceInMessage(response, call, resolved);
                 if (ToolNameResolver.RepairNotice(call.PluginName, call.FunctionName, resolution) is { } notice)
-                    Console.WriteLine($"~ {notice}");
+                    Console.WriteLine(CommandOutput.Hint(notice));
             }
 
+            // 参数不做「还原」：线上参数值本来就是字符串（结构化的也是 JSON 文本），
+            // 自写绑定器（Llm/ToolBinding.cs）已按声明类型大小写不敏感地反序列化。
+            // 早先为了绕开绑定器大小写敏感的缺陷而加的那道二次反序列化，会把线上字符串
+            // 全部改写进历史并每次打印一行提示——既多花一次转换，也让会话里的参数写法
+            // 与模型实际返回的不一致。整段删除。
             effective.Add(resolved);
         }
 
@@ -1011,10 +2102,12 @@ public sealed partial class AgentService
             return new FunctionResultContent(call, nameError);
         }
 
-        // SK 解析 tool_calls.arguments 失败时把异常挂在 FunctionCallContent.Exception 上，
+        // 解析 tool_calls.arguments 失败时把异常挂在 FunctionCallContent.Exception 上，
         // InvokeAsync 会直接抛出。提前识别并换成可操作提示——否则模型只看到一行英文报错，
         // 不知道工具没执行、也不知道怎么改，往往直接结束这一轮（实测会话 20261027-175104）。
-        if (call.Exception is not null && InvalidToolArgs.BuildFailureText(call.FunctionName, call.Exception) is { } argError)
+        // 传 ToolRegistry 与 call 是为了分辨「arguments 为空」与「JSON 语法错」——两者共享同一个
+        // 异常类型，只看异常会把「一个参数都没传」误诊成「转义/截断写错」（会话 20261107-083551）。
+        if (InvalidToolArgs.BuildFailureText(_tools, call) is { } argError)
         {
             DebugLog.Write(DebugLog.Category.Tool,
                 $"← {ToolCallLabelFull(call)} 参数无效，未执行 {sw.ElapsedMilliseconds}ms");
@@ -1023,10 +2116,13 @@ public sealed partial class AgentService
 
         try
         {
-            var result = await call.InvokeAsync(_kernel, ct);
+            // 未声明的参数：绑定器按 SK 语义静默忽略、工具照常返回成功——模型以为参数生效了。
+            // 警告追加在结果尾部（首行不动，ToolFailure 的首行失败判定不受影响），
+            // 主 Agent 串行/并行与子代理共用 UnknownToolArgs.InvokeAsync。
+            var result = await UnknownToolArgs.InvokeAsync(_tools, call, ct);
             var text = result.Result?.ToString() ?? "";
             DebugLog.Write(DebugLog.Category.Tool,
-                $"← {ToolCallLabelFull(call)} OK {sw.ElapsedMilliseconds}ms {text.Length} 字符");
+                $"← {ToolCallLabelFull(call)} 成功 {sw.ElapsedMilliseconds}ms {text.Length} 字符");
             DebugLog.VerboseWrite(DebugLog.Category.Tool,
                 $"← {ToolCallLabelFull(call)} 结果: {DebugLog.Clamp(text, 1000)}");
             return result;
@@ -1052,7 +2148,8 @@ public sealed partial class AgentService
     /// 串行执行单个工具调用：权限检查 → preToolUse 钩子 → 静态或快慢分流的进度展示 → 写回历史/会话 → postToolUse 钩子。
     /// 会打印 diff / 弹确认框 / 输出清单的工具必须走这里（并行会互相覆盖）。
     /// </summary>
-    private async Task ExecuteToolCallAsync(FunctionCallContent call, CancellationToken ct)
+    private async Task ExecuteToolCallAsync(
+        FunctionCallContent call, CancellationToken ct, IReadOnlySet<string>? offered = null)
     {
         ct.ThrowIfCancellationRequested();
 
@@ -1064,7 +2161,20 @@ public sealed partial class AgentService
         {
             MarkToolError(call);
             PersistToolResult(call, denial, isError: true);
-            Console.WriteLine($"! 已拦截 {callLabel}：{denial}");
+            RecordTurnTool(call, denial, failed: true);
+            Console.WriteLine(CommandOutput.Warning($"已拦截 {callLabel}：{denial}"));
+            return;
+        }
+
+        // 本轮工具集核对：请求里没下发这个函数（为收尾/侦察/验证临时收紧过工具集）→ 不执行。
+        // 排在权限之后：被用户或策略永久禁用的工具该报「已拦截」，报成「本轮未开放」
+        // 会让模型以为下一轮就能用，白白重试。
+        if (ToolOfferGuard.Denial(call.FunctionName, offered) is { } notOffered)
+        {
+            MarkToolError(call);
+            PersistToolResult(call, notOffered, isError: true);
+            RecordTurnTool(call, notOffered, failed: true);
+            Console.WriteLine(CommandOutput.Warning($"本轮未开放 {callLabel}"));
             return;
         }
 
@@ -1077,11 +2187,12 @@ public sealed partial class AgentService
             {
                 MarkToolError(call);
                 PersistToolResult(call, pre.Message, isError: true);
-                Console.WriteLine($"! 钩子阻断 {callLabel}：{SummarizeHookOutput(pre.Message)}");
+                RecordTurnTool(call, pre.Message, failed: true);
+                Console.WriteLine(CommandOutput.Warning($"钩子阻断 {callLabel}：{SummarizeHookOutput(pre.Message)}"));
                 return;
             }
             if (pre.Message.Length > 0)
-                Console.WriteLine($"~ 钩子 {callLabel}: {SummarizeHookOutput(pre.Message)}");
+                Console.WriteLine(CommandOutput.Hint($"钩子 {callLabel}: {SummarizeHookOutput(pre.Message)}"));
         }
 
         // 调用目标提示 → “打开了什么”：动词（写入文件/搜索/执行…）+ 参数细节
@@ -1094,12 +2205,18 @@ public sealed partial class AgentService
         {
             MarkToolError(call);
             PersistToolResult(call, blocked, isError: true);
-            Console.WriteLine($"! 重复失败拦截 {callLabel}{targetText}：同一个调用已连续失败 {ToolFailureGuard.BlockAtIdenticalFailures} 次，本次未执行");
+            RecordTurnTool(call, blocked, failed: true);
+            NudgeGate.Hit("tool_repeat");   // 安全类：只计命中，没有开关
+            Console.WriteLine(CommandOutput.Warning($"重复失败拦截 {callLabel}{targetText}：同一个调用已连续失败 {ToolFailureGuard.BlockAtIdenticalFailures} 次，本次未执行"));
             return;
         }
 
-        var startLine = FormatToolStart(action, detail, color: true);
-        var prefix = startLine + "  ";
+        // 长路径/长命令在窄窗口里会折行：先按显示宽度切好，续行缩进 2 列，
+        // 否则终端自动折行时续行从第 0 列起排，与整屏其他行的左边界对不上。
+        var startLines = WrapToolLine(action, detail, WrapWidth(), color: true);
+        var startLine = string.Join('\n', startLines);
+        // 动态计时行只接首行（\r 原地刷新不支持多行）
+        var prefix = startLines[0] + "  ";
         var sw = Stopwatch.StartNew();
 
         // 仅“安静工具 + 交互终端”才可能启用动态计时
@@ -1122,6 +2239,12 @@ public sealed partial class AgentService
                     Console.WriteLine(CompletionLine(action, sw.Elapsed, failed, text, color: true));
                     if (omitted > 0) Console.WriteLine(ToolResultBudget.ConsoleLine(omitted));
                 }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    // 用户中断不是工具失败：继续往上抛，由外层记 EndTurn("cancelled")，
+                    // 不能写成模型可见的「调用失败」并污染失败护栏。
+                    throw;
+                }
                 catch (Exception ex)
                 {
                     RecordToolException(call, ex);
@@ -1133,6 +2256,9 @@ public sealed partial class AgentService
             // 交互终端 + 安静工具 → 快慢分流：
             // 先静态打印开始行（不换行），保证“打开了什么”始终可见；
             // 超过阈值仍未结束才切换到动态 \r 刷新（避免快速工具产生 \r 残影）。
+            // 折行后的续行先整行写出，最后一行留给计时行原地刷新。
+            for (var i = 0; i < startLines.Count - 1; i++)
+                Console.WriteLine(startLines[i]);
             Console.Out.Write(prefix);
             var invokeTask = InvokeToolLoggedAsync(call, ct);
             var raced = await Task.WhenAny(invokeTask, Task.Delay(DynamicLiveMs));
@@ -1147,6 +2273,10 @@ public sealed partial class AgentService
                     await RunPostHooksAsync(call, text, ct);
                     Console.WriteLine(CompletionLine(action, sw.Elapsed, failed, text, color: true));
                     if (omitted > 0) Console.WriteLine(ToolResultBudget.ConsoleLine(omitted));
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    throw;
                 }
                 catch (Exception ex)
                 {
@@ -1169,6 +2299,11 @@ public sealed partial class AgentService
                         appendElapsed: false);
                     if (omitted > 0) Console.WriteLine(ToolResultBudget.ConsoleLine(omitted));
                 }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    live.Finish("");
+                    throw;
+                }
                 catch (Exception ex)
                 {
                     RecordToolException(call, ex);
@@ -1182,6 +2317,32 @@ public sealed partial class AgentService
         {
             CommandProgress.End();
         }
+    }
+
+    /// <summary>
+    /// 把一次工具结果记进本轮账本（轮末推荐下一步的依据）。**必须按模型给出的调用顺序调用**——
+    /// 「失败之后又验证通过」的判定依赖先后。失败/成功只认 <see cref="ToolFailure.Judge"/>，
+    /// 是不是验证调用只认 <see cref="VerifyStaleness"/>，不在这里另写一套字符串匹配。
+    /// </summary>
+    private void RecordTurnTool(FunctionCallContent call, string? text, bool? failed = null)
+    {
+        var name = call.FunctionName;
+        var command = VerifyStaleness.ResolveCommand(name, call.Arguments);
+        var verification = VerifyStaleness.IsVerification(name, command);
+        var outcome = ToolFailure.Judge(call, text);
+        // 被权限/钩子/护栏/本轮工具集拦下的写类调用**没有改到文件**：算成「写了」会让
+        // ChangedAfterVerify 误判「验证已过期」，轮末推荐据此催模型重跑一次根本没必要的构建。
+        // 写在 .agent-tmp 里的脚手架同样不算——改核对脚本不会让一次构建结果失效。
+        // 与密度计数共用同一条判据（VerifyReminder.CountsAsProjectWrite），不在这里另拼条件。
+        var failedNow = failed ?? outcome == ToolFailure.ToolOutcome.Failure;
+        var wroteFile = VerifyReminder.CountsAsProjectWrite(
+            name, failedNow, call.Arguments, WorkingRoot, _settings.TempDir);
+        _turnLedger.Record(
+            name,
+            failedNow,
+            verification,
+            verified: verification && outcome == ToolFailure.ToolOutcome.Success,
+            wrote: wroteFile);
     }
 
     /// <summary>
@@ -1203,12 +2364,13 @@ public sealed partial class AgentService
         // 传 call 而不是函数名：筛选/比较类命令（findstr/grep/diff）的退出码 1 是结果不是失败。
         var failed = ToolFailure.IsFailure(call, text);
         if (failed) MarkToolError(call);
-        // 轮末推荐下一步：按工具记录**最新**结果——同一工具先失败、后来重试成功时撤掉失败标记
-        RecordTurnToolOutcome(_turnToolOutcomes, call.FunctionName, failed);
+        // 轮末推荐下一步：按**模型给出的调用顺序**记账（同一工具先失败后来成功会覆盖；
+        // 失败之后又验证通过的不再算「未解决」）
+        RecordTurnTool(call, text);
 
         // 重复失败护栏：提示**追加在结果尾部**（而不是另起一条消息），模型下一步就能看到，
         // 历史回放与会话文件也保持一致。
-        if (_failureGuard.Record(call, failed) is { } hint)
+        if (_failureGuard.Record(call, failed, text) is { } hint)
             text = (text ?? "") + hint;
 
         // 失败自助诊断：把常见报错翻译成「下一步该做什么」（只在该工具确实失败时给，
@@ -1218,11 +2380,23 @@ public sealed partial class AgentService
 
         // 重复成功调用提示：只有**成功且结果逐字节相同**才算「原地重跑」，
         // 读后写过再读同一路径（结果会变）不会被误判。
-        if (!failed && _repeatGuard.Observe(call, text) is { } repeated)
-            text += repeated;
+        // 幂等列表类工具（list_files）重复到阈值时 DropResult 为真：模型侧整体换成一句说明，
+        // 会话文件仍保留完整清单（审计/导出不该因为省上下文而丢内容）。
+        string? sessionText = null;
+        if (!failed)
+        {
+            var verdict = _repeatGuard.ObserveWithVerdict(call, text);
+            if (verdict.DropResult)
+            {
+                sessionText = text;
+                text = verdict.Text;
+            }
+            else if (verdict.Text is { } repeated)
+                text += repeated;
+        }
 
         // 收尾统一走 PersistToolResult（进历史前过上下文预算，会话文件留完整原文）。
-        omitted = PersistToolResult(call, text, failed);
+        omitted = PersistToolResult(call, text, failed, sessionText);
         return failed;
     }
 
@@ -1238,23 +2412,42 @@ public sealed partial class AgentService
     /// </summary>
     /// <param name="appendSession">会话文件写入回调（生产传 <c>_sessions.AppendToolResult</c>，测试可换成内存收集器）。</param>
     /// <returns>被省略的字符数（0 表示未截断），调用方据此决定是否打印提示。</returns>
+    /// <param name="sessionText">
+    /// 会话文件要写的文本；null 表示与 <paramref name="text"/> 相同。只有「丢弃重复正文」时不同——
+    /// 模型看到的是省流版说明，落盘保留完整原文（与上下文预算同一取向）。
+    /// </param>
     internal static int PersistToolResult(
         ChatHistory history,
         FunctionCallContent call,
         string? text,
         bool isError,
-        Action<string?, bool> appendSession)
+        Action<string?, bool> appendSession,
+        string? sessionText = null)
     {
         var budget = ToolResultBudget.Apply(text);
         history.Add(new FunctionResultContent(call, budget.Text).ToChatMessage());
-        appendSession(text, isError);
+        appendSession(sessionText ?? text, isError);
         return budget.Omitted;
     }
 
+    /// <summary>
+    /// 本轮的工具清单（<see cref="ToolNameResolver.Catalog"/> 的快照），供工具结果落盘反查插件名。
+    /// 每轮在写 <c>tool_call</c> 前刷新一次；没来得及刷新（理论上不会发生）时惰性重建。
+    /// </summary>
+    private IReadOnlyList<(string Plugin, string Function)>? _persistCatalog;
+
+    private IReadOnlyList<(string Plugin, string Function)> PersistCatalog()
+        => _persistCatalog ??= ToolNameResolver.Catalog(_tools);
+
     /// <summary>实例版：绑定本会话的历史与会话文件，调用方只关心文本与是否失败。</summary>
-    private int PersistToolResult(FunctionCallContent call, string? text, bool isError) =>
-        PersistToolResult(_history, call, text, isError,
-            (t, e) => _sessions.AppendToolResult(call.PluginName ?? "", call.FunctionName ?? "", t, e));
+    private int PersistToolResult(FunctionCallContent call, string? text, bool isError, string? sessionText = null)
+    {
+        // 与 tool_call 用**同一个**身份：模型只给函数名（Apply 之后 PluginName 仍是 null）时，
+        // 这里若直接写 call.PluginName ?? "" 就会让同一调用的两行一个有名一个空。
+        var (plugin, function) = ToolNameResolver.PersistedIdentity(call, PersistCatalog());
+        return PersistToolResult(_history, call, text, isError,
+            (t, e) => _sessions.AppendToolResult(plugin, function, t, e), sessionText);
+    }
 
     /// <summary>
     /// 工具**抛异常**时的统一收尾：错误文本 + 护栏记录 + 写历史/会话。
@@ -1263,11 +2456,12 @@ public sealed partial class AgentService
     private void RecordToolException(FunctionCallContent call, Exception ex)
     {
         MarkToolError(call);
-        // 轮末推荐下一步：异常同样算失败（按工具记最新结果）
-        RecordTurnToolOutcome(_turnToolOutcomes, call.FunctionName, failed: true);
-        // 参数类失败（JSON 解析失败 / 参数类型不匹配）：换成可执行的中文指引（见 InvalidToolArgs），
-        // 其余异常保持原文。
-        var text = InvalidToolArgs.BuildFailureText(call.FunctionName, ex) ?? $"调用失败: {ex.Message}";
+        // 轮末推荐下一步：异常同样算失败（按调用顺序记账，工具名按最新结果覆盖）
+        RecordTurnTool(call, null, failed: true);
+        // 参数类失败（JSON 解析失败 / 参数类型不匹配 / arguments 为空）：换成可执行的中文指引
+        // （见 InvalidToolArgs），其余异常保持原文。传 ToolRegistry 与 call 才能分辨「没传参数」与
+        // 「JSON 写错」——两者共享同一个异常类型。
+        var text = InvalidToolArgs.BuildFailureText(_tools, call, ex) ?? $"调用失败: {ex.Message}";
         if (_failureGuard.Record(call, failed: true) is { } hint)
             text += hint;
         if (FailureHint.Suffix(text) is { } advice)
@@ -1276,12 +2470,12 @@ public sealed partial class AgentService
     }
 
     /// <summary>
-    /// 工具调用结束行的统一格式：失败时显示 <c>x</c> 与首行原因，否则 <c>+</c>。
-    /// 标记固定 2 列纯 ASCII，与开始行的 <c>&gt; </c> 对齐（符号宽度因终端字体而异，混用会错列）。
+    /// 工具调用结束行的统一格式：失败时显示 <c>X</c> 与首行原因，否则 <c>V</c>。
+    /// 标记固定 2 列纯 ASCII，与开始行的 <c>O </c> 对齐（符号宽度因终端字体而异，混用会错列）。
     /// **不再重复目标文本**——开始行刚打印过（还带着 diff），重复一遍就占掉一行的信息量。
     ///
-    /// 中文动作（读取文件/搜索/执行…）用 <c>+ 读取文件 · 1.2s</c> 这种短语式；
-    /// 函数名（E2E/未知工具）保留 <c>+ write_file 完成 · 1.2s</c>，读起来才不别扭。
+    /// 中文动作（读取文件/搜索/执行…）用 <c>V 读取文件 · 1.2s</c> 这种短语式；
+    /// 函数名（E2E/未知工具）保留 <c>V write_file 完成 · 1.2s</c>，读起来才不别扭。
     /// </summary>
     /// <param name="color">是否上色（E2E 与管道默认 false，终端调用传 true）。</param>
     /// <param name="alwaysShowElapsed">动态计时行收尾时用：哪怕不到 1 秒也把耗时带上。</param>
@@ -1294,8 +2488,8 @@ public sealed partial class AgentService
 
         if (!failed)
         {
-            var body = cjk ? $"+ {label}{suffix}" : $"+ {label} 完成{suffix}";
-            return color ? TerminalStyle.Success("+ ") + body[2..] : body;
+            var body = CommandOutput.SuccessMark + (cjk ? $"{label}{suffix}" : $"{label} 完成{suffix}");
+            return color ? TerminalStyle.Success(CommandOutput.SuccessMark) + body[2..] : body;
         }
 
         // 异常兜底文案自带「调用失败: 」前缀（见各处 catch），显示时去掉避免重复
@@ -1303,10 +2497,10 @@ public sealed partial class AgentService
         const string prefix = "调用失败: ";
         if (reason.StartsWith(prefix, StringComparison.Ordinal)) reason = reason[prefix.Length..];
 
-        var line = cjk
-            ? $"x {label}{suffix} — {reason}"
-            : $"x {label} 失败{suffix}: {reason}";
-        return color ? TerminalStyle.Failure("x ") + line[2..] : line;
+        var line = CommandOutput.FailureMark + (cjk
+            ? $"{label}{suffix} — {reason}"
+            : $"{label} 失败{suffix}: {reason}");
+        return color ? TerminalStyle.Failure(CommandOutput.FailureMark) + line[2..] : line;
     }
 
     /// <summary>
@@ -1319,6 +2513,7 @@ public sealed partial class AgentService
     /// <summary>并行批次里单个工具的执行结果。</summary>
     private sealed record ToolCallOutcome(
         string Label,
+        string Detail,
         TimeSpan Elapsed,
         FunctionResultContent? Result,
         string? ErrorText,
@@ -1328,36 +2523,60 @@ public sealed partial class AgentService
     /// <summary>
     /// 并发执行一批可并行的工具调用。
     ///
-    /// 先把所有「开始」行静态打印出来（“打开了什么”始终可见），再并发调用；
-    /// 全部结束后按原顺序打印完成/失败行、写历史、写会话文件、跑 postToolUse 钩子。
+    /// 先打印一组「<c>* 并行执行 N 个工具</c> + 清单」开始块（“打开了什么”始终可见），再并发调用；
+    /// 全部结束后按原顺序写历史/会话文件、跑 postToolUse 钩子，最后打印一条总结行
+    /// （<c>+ 并行执行 5 个工具 · 0.4s</c>，有失败时改 <c>!</c> 并逐条点名）。
+    ///
+    /// 早先是逐个打印 <c>&gt; 读取文件 …</c> 开始行、结束再逐个打印 <c>+ 读取文件</c> 完成行：
+    /// 并行时两者被隔开，5 条完成行长得一模一样，谁对应哪个文件看不出来（串行没这问题，
+    /// 完成行紧贴在它自己的开始行下面）。改成一组之后清单只出现一次，耗时也只剩整批一个数字——
+    /// 单个读取各 0.3s 本来就没有信息量。
+    ///
     /// 历史与 jsonl 的写入都在主线程按序完成，避免多线程写文件或打乱「调用 ↔ 结果」配对。
     /// </summary>
-    private async Task ExecuteParallelBatchAsync(IReadOnlyList<FunctionCallContent> batch, CancellationToken ct)
+    private async Task ExecuteParallelBatchAsync(
+        IReadOnlyList<FunctionCallContent> batch, CancellationToken ct, IReadOnlySet<string>? offered = null)
     {
         ct.ThrowIfCancellationRequested();
 
         var outcomes = new ToolCallOutcome[batch.Count];
         var runnable = new List<int>();
 
-        // ① 前置检查（权限 / preToolUse 钩子）与开始行：串行，输出不能交错
+        // ① 前置检查（本轮工具集 / 权限 / preToolUse 钩子 / 重复失败护栏）：串行，输出不能交错
         for (var i = 0; i < batch.Count; i++)
         {
             var call = batch[i];
             var label = ToolCallLabel(call);
             var (action, detail) = SplitCallTarget(call);
             var targetText = detail.Length > 0 ? $" ({detail})" : "";
-            outcomes[i] = new ToolCallOutcome(action, TimeSpan.Zero, null, null, AlreadyReported: false);
+            outcomes[i] = new ToolCallOutcome(action, detail, TimeSpan.Zero, null, null, AlreadyReported: false);
 
             if (!ToolPolicy.IsAllowed(call.FunctionName, call.Arguments, out var denial))
             {
                 MarkToolError(call);
+                RecordTurnTool(call, denial, failed: true);
                 outcomes[i] = outcomes[i] with
                 {
                     Result = new FunctionResultContent(call, denial),
                     ErrorText = denial,
                     AlreadyReported = true,
                 };
-                Console.WriteLine($"! 已拦截 {label}：{denial}");
+                Console.WriteLine(CommandOutput.Warning($"已拦截 {label}：{denial}"));
+                continue;
+            }
+
+            // 与串行路径同一条闸门、同一个先后次序（权限在前）：这一轮没下发的函数不执行
+            if (ToolOfferGuard.Denial(call.FunctionName, offered) is { } notOffered)
+            {
+                MarkToolError(call);
+                RecordTurnTool(call, notOffered, failed: true);
+                outcomes[i] = outcomes[i] with
+                {
+                    Result = new FunctionResultContent(call, notOffered),
+                    ErrorText = notOffered,
+                    AlreadyReported = true,
+                };
+                Console.WriteLine(CommandOutput.Warning($"本轮未开放 {label}"));
                 continue;
             }
 
@@ -1367,41 +2586,55 @@ public sealed partial class AgentService
                 if (!pre.Allowed)
                 {
                     MarkToolError(call);
+                    RecordTurnTool(call, pre.Message, failed: true);
                     outcomes[i] = outcomes[i] with
                     {
                         Result = new FunctionResultContent(call, pre.Message),
                         ErrorText = pre.Message,
                         AlreadyReported = true,
                     };
-                    Console.WriteLine($"! 钩子阻断 {label}：{SummarizeHookOutput(pre.Message)}");
+                    Console.WriteLine(CommandOutput.Warning($"钩子阻断 {label}：{SummarizeHookOutput(pre.Message)}"));
                     continue;
                 }
                 if (pre.Message.Length > 0)
-                    Console.WriteLine($"~ 钩子 {label}: {SummarizeHookOutput(pre.Message)}");
+                    Console.WriteLine(CommandOutput.Hint($"钩子 {label}: {SummarizeHookOutput(pre.Message)}"));
             }
 
             // 重复失败护栏（与串行路径同规则）：同一签名已失败到上限就不再执行
             if (_failureGuard.BlockReason(call) is { } blocked)
             {
                 MarkToolError(call);
+                RecordTurnTool(call, blocked, failed: true);
                 outcomes[i] = outcomes[i] with
                 {
                     Result = new FunctionResultContent(call, blocked),
                     ErrorText = blocked,
                     AlreadyReported = true,
                 };
-                Console.WriteLine($"! 重复失败拦截 {label}{targetText}：同一个调用已连续失败 {ToolFailureGuard.BlockAtIdenticalFailures} 次，本次未执行");
+                NudgeGate.Hit("tool_repeat");   // 安全类：只计命中，没有开关
+                Console.WriteLine(CommandOutput.Warning($"重复失败拦截 {label}{targetText}：同一个调用已连续失败 {ToolFailureGuard.BlockAtIdenticalFailures} 次，本次未执行"));
                 continue;
             }
 
-            Console.WriteLine(FormatToolStart(action, detail, color: true));
             runnable.Add(i);
         }
 
-        // ② 并发调用（只有一批时才提示，单个等同于串行）
-        if (runnable.Count > 1)
-            Console.WriteLine(TerminalStyle.Accent($"> 并行执行 {runnable.Count} 个工具"));
+        // ② 开始块：整批一条清单（只剩一个可执行项时退回串行形态，清单反而多占行）
+        var asTree = runnable.Count > 1;
+        if (asTree)
+        {
+            foreach (var line in FormatParallelStart(
+                         [.. runnable.Select(i => (outcomes[i].Label, outcomes[i].Detail))], WrapWidth()))
+                Console.WriteLine(line);
+        }
+        else
+        {
+            foreach (var i in runnable)
+                foreach (var line in WrapToolLine(outcomes[i].Label, outcomes[i].Detail, WrapWidth(), color: true))
+                    Console.WriteLine(line);
+        }
 
+        var batchSw = Stopwatch.StartNew();
         await Task.WhenAll(runnable.Select(async index =>
         {
             var call = batch[index];
@@ -1415,7 +2648,7 @@ public sealed partial class AgentService
                 if (failed) MarkToolError(call);
 
                 // 重复失败护栏：与串行路径一致，提示追加到结果尾部（护栏自身线程安全）
-                var guardHint = _failureGuard.Record(call, failed);
+                var guardHint = _failureGuard.Record(call, failed, text);
                 if (guardHint is not null)
                 {
                     text = (text ?? "") + guardHint;
@@ -1429,13 +2662,6 @@ public sealed partial class AgentService
                     content = new FunctionResultContent(call, text);
                 }
 
-                // 重复成功调用提示：与串行路径同一套判定（护栏自身线程安全）
-                if (!failed && _repeatGuard.Observe(call, text) is { } repeated)
-                {
-                    text = (text ?? "") + repeated;
-                    content = new FunctionResultContent(call, text);
-                }
-
                 outcomes[index] = outcomes[index] with
                 {
                     Elapsed = sw.Elapsed,
@@ -1445,11 +2671,17 @@ public sealed partial class AgentService
                     ErrorText = failed ? ToolFailure.Summary(text) : null,
                 };
             }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                // 并行批次里同样不能把取消吞成工具失败：抛给 Task.WhenAll，由外层按中断收尾。
+                throw;
+            }
             catch (Exception ex)
             {
                 MarkToolError(call);
-                // 参数类失败（JSON 解析失败 / 参数类型不匹配）：换成可执行的中文指引（与串行路径同一口径）。
-                var text = InvalidToolArgs.BuildFailureText(call.FunctionName, ex) ?? $"调用失败: {ex.Message}";
+                // 参数类失败（JSON 解析失败 / 参数类型不匹配 / arguments 为空）：换成可执行的中文
+                // 指引（与串行路径同一口径；传 ToolRegistry 与 call 才能分辨后两种）。
+                var text = InvalidToolArgs.BuildFailureText(_tools, call, ex) ?? $"调用失败: {ex.Message}";
                 if (_failureGuard.Record(call, failed: true) is { } hint)
                     text += hint;
                 if (FailureHint.Suffix(text) is { } advice)
@@ -1463,37 +2695,72 @@ public sealed partial class AgentService
             }
         }));
 
-        // ③ 按原顺序收尾：写历史/会话 → 打印完成行 → postToolUse 钩子
+        // ③ 按原顺序收尾：写历史/会话 → postToolUse 钩子；完成行整批只打一条总结
+        var reported = new List<(string Label, string Detail, TimeSpan Elapsed, bool Failed, string? Text)>();
         for (var i = 0; i < batch.Count; i++)
         {
             var call = batch[i];
             var outcome = outcomes[i];
-            if (outcome.Result is null)
+            // 取成局部变量再用：outcome 是结构体、Result 是属性，多次访问属性会让编译器
+            // 丢掉上面那次空判断的流状态（CS8602），而且这两处本来就该看同一个快照。
+            var result = outcome.Result;
+            if (result is null)
                 continue;
 
-            // 轮末推荐下一步：并行路径的结果记录放在主线程收尾阶段（Dictionary 非线程安全，
-            // 不能在并发任务里直接写）；按工具记最新结果，成功会撤掉此前的失败标记。
-            RecordTurnToolOutcome(_turnToolOutcomes, call.FunctionName, outcome.ErrorText is not null);
+            // 轮末推荐下一步：并行路径的结果记录放在主线程收尾阶段（账本非线程安全，
+            // 不能在并发任务里直接写）；按模型原始顺序记账，同一工具成功会覆盖此前的失败。
+            RecordTurnTool(call, result.Result?.ToString());
 
             // 与串行路径共用同一套收尾：进历史前过上下文预算，会话文件留完整原文。
             // （并行工具都是 read_file / grep / web_fetch 这类产出最大的读类工具，
             //   一批就能超过窗口，所以这条路径尤其不能漏。）
-            var fullText = outcome.Result.Result?.ToString();
-            var omitted = PersistToolResult(call, fullText, isError: outcome.ErrorText is not null);
+            var fullText = result.Result?.ToString();
 
-            if (outcome.AlreadyReported)
-                continue;
+            // 重复成功调用提示：在**主线程按模型原始顺序**判定，而不是在并发任务里按完成顺序——
+            // 连续链（同签名紧挨着出现）依赖顺序，完成顺序是随机的，判定会时有时无。
+            string? modelText = fullText;
+            string? sessionText = null;
+            if (outcome.ErrorText is null)
+            {
+                var verdict = _repeatGuard.ObserveWithVerdict(call, fullText);
+                if (verdict.DropResult)
+                {
+                    sessionText = fullText;
+                    modelText = verdict.Text;
+                }
+                else if (verdict.Text is { } repeated)
+                    modelText = (fullText ?? "") + repeated;
+            }
 
-            Console.WriteLine(CompletionLine(
-                outcome.Label, outcome.Elapsed,
-                outcome.ErrorText is not null, fullText, color: true));
+            var omitted = PersistToolResult(call, modelText, isError: outcome.ErrorText is not null, sessionText);
             if (omitted > 0) Console.WriteLine(ToolResultBudget.ConsoleLine(omitted));
 
             // postToolUse 只对「真的执行过」的调用跑（被权限/钩子拦下的 AlreadyReported 与抛异常的都不跑），
             // 文本级失败也算执行过——钩子常用来做审计/日志，漏掉失败调用反而看不出问题。
             if (outcome.Executed)
                 await RunPostHooksAsync(call, fullText, ct);
+
+            if (!outcome.AlreadyReported)
+                reported.Add((outcome.Label, outcome.Detail, outcome.Elapsed,
+                              outcome.ErrorText is not null, fullText));
         }
+
+        if (reported.Count == 0) return;
+
+        if (!asTree)
+        {
+            // 只有一个可执行项：退回串行的两行形态（清单只为一行列表，反而多占地方）
+            var only = reported[0];
+            Console.WriteLine(CompletionLine(
+                only.Label, only.Elapsed, only.Failed, only.Text, color: true));
+            return;
+        }
+
+        var failedCount = reported.Count(o => o.Failed);
+        Console.WriteLine(FormatParallelDone(reported.Count, batchSw.Elapsed, failedCount, color: true));
+        // 总结行只说「几个失败」，点名到具体文件才知道该去看哪个。
+        foreach (var outcome in reported.Where(o => o.Failed))
+            Console.WriteLine(FormatParallelFailure(outcome.Label, outcome.Detail, outcome.Text, color: true));
     }
 
     // ------------------------------------------------------------------
@@ -1545,13 +2812,20 @@ public sealed partial class AgentService
         }
     }
 
-    /// <summary>是否允许切换到备用模型：未输出正文、非用户取消、异常属于暂时不可用、且模型确实不同。</summary>
+    /// <summary>
+    /// 是否允许切换到备用模型：未输出正文、非用户取消、异常属于暂时不可用或网关不认当前模型名、
+    /// 且模型确实不同。
+    ///
+    /// 为什么要单独放行「不认识模型名」：<see cref="IsModelUnavailable"/> 把 404 排除在外，
+    /// 判断是「换模型也解决不了」——这对鉴权/路由错误成立，但**对模型名不存在恰好是反的**：
+    /// 换一个网关认得的模型就能继续（会话 <c>20261116-001706</c> 第 1 轮即此情形）。
+    /// </summary>
     private bool CanUseFallback(CancellationToken ct, Exception ex, bool streamedAny)
     {
         if (ct.IsCancellationRequested || streamedAny) return false;
         if (FallbackModel is not { } fallback) return false;
         if (string.Equals(fallback, CurrentModel, StringComparison.OrdinalIgnoreCase)) return false;
-        return IsModelUnavailable(ex);
+        return IsModelUnavailable(ex) || ModelNameResolver.IsUnknownModel(ex);
     }
 
     /// <summary>
@@ -1651,18 +2925,13 @@ public sealed partial class AgentService
         return false;
     }
 
-    /// <summary>反射读取异常的 StatusCode（SK 的 HttpOperationException 与 HttpRequestException 属性类型不同）。</summary>
-    private static int? TryGetStatusCode(Exception ex)
+    /// <summary>异常携带的 HTTP 状态码：网关非 2xx（<see cref="LlmApiException"/>）或传输层的 <see cref="HttpRequestException"/>。</summary>
+    private static int? TryGetStatusCode(Exception ex) => ex switch
     {
-        var value = ex.GetType().GetProperty("StatusCode")?.GetValue(ex);
-        return value switch
-        {
-            int i => i,
-            System.Net.HttpStatusCode code => (int)code,
-            null => null,
-            _ => int.TryParse(value.ToString(), out var parsed) ? parsed : null,
-        };
-    }
+        LlmApiException api => api.StatusCode,
+        HttpRequestException { StatusCode: { } code } => (int)code,
+        _ => null,
+    };
 
     /// <summary>把异常压成单行短描述（终端提示用）。纯函数，供 E2E 覆盖。</summary>
     internal static string SummarizeException(Exception ex, int maxChars = 160)
@@ -1675,8 +2944,8 @@ public sealed partial class AgentService
 
     /// <summary>
     /// 流式完成一次模型调用：正文边生成边打印到终端，工具调用用
-    /// <see cref="FunctionCallContentBuilder"/> 从增量更新中聚合，返回与
-    /// <c>GetChatMessageContentAsync</c> 等价的 ChatMessageContent（正文 + 工具调用）。
+    /// <see cref="StreamedMessageBuilder"/> 从增量更新中聚合，返回与
+    /// <see cref="ChatClient.CompleteAsync"/> 等价的 ChatMessageContent（正文 + 工具调用）。
     /// </summary>
     /// <param name="onFirstText">首次收到正文时回调（调用方据此判断“已经输出过内容，不能再重试”）。</param>
     /// <param name="onFinishReason">
@@ -1684,45 +2953,66 @@ public sealed partial class AgentService
     /// 与非流式路径保持一致。
     /// </param>
     private async Task<ChatMessageContent> StreamCompletionAsync(
-        OpenAIPromptExecutionSettings settings,
+        ChatRequestOptions settings,
         Stopwatch thinkSw,
         CancellationToken ct,
         Action? onFirstText = null,
         Action<string?>? onFinishReason = null)
     {
-        var text = new StringBuilder();
-        var calls = new FunctionCallContentBuilder();
+        // 正文（含紧随其后的「思考中」计时行）自成一段：与上面的提示/盒子/工具行之间空一行。
+        // 必须在计时行之前声明，否则空行会插在「思考中」和正文之间。
+        OutputRhythm.Begin(BlockKind.Text);
+
+        var reply = new StreamedMessageBuilder();
         var gotText = false;
-        string? finishReason = null;
+        var narrationFlushed = false;   // 旁白只在「第一次出现工具调用分片」时收尾一次
 
         // Markdown 渲染：交互终端开启；管道/CI 原样输出（不留 ANSI 控制码）。
         // 渲染器按行增量工作，未完成的行留在缓冲里，代码围栏状态跨 chunk 保持。
+        // streamPartial：模型调用工具前的旁白通常是一句没有换行的话，整行要等流结束才渲染，
+        // 而上面「思考完成」已在第一个分片时打出——中间那段空白就是用户反馈的「停顿一下才展示内容」。
+        // 实时流式允许把**确定是普通段落**的半行先打出去（标题/列表/表格/行内标记仍等整行）。
         var markdown = _settings.RenderMarkdown && !Console.IsOutputRedirected
-            ? new MarkdownStreamRenderer(ansi: true, maxWidth: Math.Max(20, TerminalUi.SafeWindowWidth() - 1))
+            ? new MarkdownStreamRenderer(ansi: true,
+                maxWidth: Math.Max(20, TerminalUi.SafeWindowWidth() - 1), gutter: true, streamPartial: true)
             : null;
 
-        // 交互终端：\r 原地刷新耗时；一旦开始出正文就收掉计时行，改为直接输出
-        var live = Console.IsOutputRedirected ? null : new LiveElapsed(ThinkingPrefix(), thinkSw);
+        // 交互终端：\r 原地刷新耗时；一旦开始出正文就收掉计时行，改为直接输出。
+        // 请求期间队首有用户消息时在行尾补一句「已收到」——长请求实测可达数分钟，此前这段时间
+        // 用户看不到任何回应，只能以为消息丢了。走明细回调而不是固定前缀：消息是**请求进行中**
+        // 才到的（请求开始时队列刚被 Drain 清空），只有每帧重算才看得到
+        // （压缩阶段同理，见 Context.QueuedInputWaitingNote）。
+        var live = Console.IsOutputRedirected ? null : new LiveElapsed(ThinkingPrefix(), thinkSw, QueuedInputDetail);
         if (live is not null) live.Start();
-        else Console.WriteLine(ThinkingPrefix() + "...");
+        else Console.WriteLine(ThinkingPrefix() + (QueuedInputDetail() is { } queued ? CommandOutput.Hint(queued) + " " : "") + "...");
 
         try
         {
-            await foreach (var chunk in _chat.GetStreamingChatMessageContentsAsync(
-                               _history, executionSettings: settings, kernel: _kernel, cancellationToken: ct))
+            await foreach (var chunk in _chat.StreamAsync(_history, settings, ct))
             {
-                // 工具调用是增量下发的（名字/参数分片），交给 SK 的构建器聚合
-                calls.Append(chunk);
+                // 工具调用是增量下发的（名字/参数分片），由构建器按 index 聚合
+                reply.Add(chunk);
 
                 // finish_reason 只在最后一个 chunk 上（与 usage 同理），最后拿到的那个为准
-                if (OutputTruncation.TryGetFinishReason(chunk.Metadata) is { } reason)
-                {
-                    finishReason = reason;
+                if (chunk.FinishReason is { } reason)
                     onFinishReason?.Invoke(reason);
-                }
 
-                if (string.IsNullOrEmpty(chunk.Content))
+                var delta = chunk.TextDelta;
+                if (string.IsNullOrEmpty(delta))
+                {
+                    // 正文说完、开始下发工具调用：把压着的半行旁白打出来并换行。
+                    // 工具调用的参数 JSON 继续流式下发，实测还要 0.6–1.5 秒才结束——
+                    // 那段时间屏幕上什么都不动，正是用户说的「思考完成后停顿一下才展示内容」。
+                    // 只收尾一次：网关若有 content 与 tool_calls 交替的分片，不能每来一片就断一次行
+                    // （后续正文仍按普通流式渲染，流结束时由 Flush 收尾）。
+                    if (markdown is not null && !narrationFlushed && chunk.ToolCallDeltas is { Count: > 0 })
+                    {
+                        narrationFlushed = true;
+                        var pending = markdown.FlushPendingLine();
+                        if (pending.Length > 0) Console.Write(pending);
+                    }
                     continue;
+                }
 
                 if (!gotText)
                 {
@@ -1730,7 +3020,7 @@ public sealed partial class AgentService
                     onFirstText?.Invoke();
                     if (live is not null)
                     {
-                        live.Finish(TerminalStyle.Success("+ ") + "思考完成");
+                        live.Finish(TerminalStyle.Success(CommandOutput.SuccessMark) + "思考完成");
                         live = null;   // 已收尾，避免 finally 再打一行
                     }
                     else
@@ -1739,10 +3029,10 @@ public sealed partial class AgentService
                     }
                 }
 
-                text.Append(chunk.Content);
-                OnTextDelta?.Invoke(chunk.Content);
-                Events.Publish(new AssistantDeltaEvent(chunk.Content));
-                Console.Write(markdown is null ? chunk.Content : markdown.Write(chunk.Content));
+                narrationFlushed = false;   // 又出正文了：下一段工具调用到来时重新收尾
+                OnTextDelta?.Invoke(delta);
+                Events.Publish(new AssistantDeltaEvent(delta));
+                Console.Write(markdown is null ? delta : markdown.Write(delta));
             }
         }
         finally
@@ -1754,61 +3044,110 @@ public sealed partial class AgentService
                 if (tail.Length > 0) Console.Write(tail);
             }
             if (live is not null)
-                live.Finish(TerminalStyle.Success("+ ") + "思考完成");
+                live.Finish(TerminalStyle.Success(CommandOutput.SuccessMark) + "思考完成");
             else if (!gotText)
                 Console.WriteLine(ThinkingDoneLine(thinkSw.Elapsed));
         }
 
-        var response = new ChatMessageContent(AuthorRole.Assistant, text.ToString());
-        foreach (var call in calls.Build())
-            response.Items.Add(call);
+        // 正文总带一个文本项（哪怕为空）：与旧版流式结果、会话记录的形状保持一致
+        var response = reply.Build();
+        response.Content ??= "";
         return response;
     }
 
     /// <summary>非流式完成一次模型调用（关闭流式、或网关不支持流式时回退）。</summary>
     private async Task<ChatMessageContent> CompleteBlockingAsync(
-        OpenAIPromptExecutionSettings settings,
+        ChatRequestOptions settings,
         Stopwatch thinkSw,
         CancellationToken ct)
     {
-        var live = Console.IsOutputRedirected ? null : new LiveElapsed(ThinkingPrefix(), thinkSw);
+        OutputRhythm.Begin(BlockKind.Text);
+        var live = Console.IsOutputRedirected ? null : new LiveElapsed(ThinkingPrefix(), thinkSw, QueuedInputDetail);
         if (live is not null) live.Start();
         else Console.WriteLine(ThinkingPrefix() + "...");
 
         try
         {
-            return await _chat.GetChatMessageContentAsync(
-                _history, executionSettings: settings, kernel: _kernel, cancellationToken: ct);
+            return await _chat.CompleteAsync(_history, settings, ct);
         }
         finally
         {
-            if (live is not null) live.Finish(TerminalStyle.Success("+ ") + "思考完成");
+            if (live is not null) live.Finish(TerminalStyle.Success(CommandOutput.SuccessMark) + "思考完成");
             else Console.WriteLine(ThinkingDoneLine(thinkSw.Elapsed));
         }
     }
 
     /// <summary>
-    /// 按 <see cref="ToolPolicy"/> 决定本轮的 FunctionChoiceBehavior：
+    /// 按 <see cref="ToolPolicy"/> 决定本轮的 <see cref="ToolChoice"/>：
     ///   - 无限制 → 默认 Auto（全部工具）；
     ///   - 有策略 → 只把允许的函数交给 Auto（模型看不到被拦截的工具，不会反复尝试）；
     ///   - 全部被禁 → None（禁用工具，模型只能纯文本作答）。
+    /// <paramref name="writeOnly"/> 为真时只开放写文件类**与构建/测试类**工具：步数预算耗尽后的「落盘轮」
+    /// 用它把还没写进文件的改动真正落盘，而不是贴进回复正文（实测 20261106-223346）。
+    /// 只要写类工具还在，就**连带开放三个前置读**（read_file / notebook_read / strings）——
+    /// <c>FileSystemPlugin</c> 的先读后写闸门只认它们登记过的读取（grep / glob / file_outline 不登记），
+    /// 只给写工具的话，模型对没读过的文件只能写脚本绕过或把代码贴进正文。详见 <see cref="ToolTightening.Filter"/>。
+    /// **必须同时放行 run_build / run_tests / run_lint**：它们走独立预算（MaxVerifySteps），
+    /// 却恰恰是收尾阶段唯一能证明「刚写进去的东西能不能编译通过」的手段——实测 20261107-174715
+    /// 里落盘轮把 run_command 一起禁掉，模型改完 5 个文件后再也没机会跑一次前端构建，
+    /// 交付物（Index.vue 14478→1151 字节）根本没被验证过。
+    /// <paramref name="verifyOnly"/> 为真时**只开放构建/测试类**工具（run_build / run_tests / run_lint）：
+    /// 验证密度提醒（<see cref="VerifyReminder"/>）的分级劝告被连续忽略、累计到硬阈值时用它
+    /// 把「先拿到验证结果」变成事实约束——这一轮模型除了验证什么也做不了，
+    /// 而不是继续请求它配合（与 <see cref="ReconBudget"/> 的硬阈值收紧同一套思路）。
+    /// 只作用于一次请求，下轮循环头重算回完整工具集。
+    /// <paramref name="noRecon"/> 为真时**剔除纯侦察类工具**（grep / glob / read_file / file_outline，
+    /// 见 <see cref="ReconBudget.IsReadTool"/>）：侦察预算的第 2 次提醒（16 步）用它把
+    /// 「继续搜索已经解决不了问题」变成事实约束——实测会话 20261107-174717 里只加重措辞，
+    /// `grep` 反而从 25 涨到 52，模型换的是关键词而不是做法。刻意**不剔** run_command 与 git_*：
+    /// 它们既可能读也可能写，按名字猜会把「跑一次构建、看一眼 git diff」也挡掉。
+    /// 只作用于一次请求，下轮循环头重算回完整工具集。
     /// 注意执行层仍会再检查一次（见 SendAsync 的工具循环），双重保险。
     /// </summary>
-    private FunctionChoiceBehavior BuildToolChoiceBehavior(bool excludeVerification = false)
+    private ToolChoice BuildToolChoice(
+        bool excludeVerification = false, bool writeOnly = false, bool verifyOnly = false,
+        bool noRecon = false)
     {
-        // 无策略限制且不需要排除验证工具：直接用默认 Auto（全部工具）。
-        if (!ToolPolicy.IsRestricted && !excludeVerification)
-            return FunctionChoiceBehavior.Auto(autoInvoke: false);
+        // 无策略限制、也不需要收紧工具集：直接用默认 Auto（全部工具）。
+        if (!ToolPolicy.IsRestricted && !excludeVerification && !writeOnly && !verifyOnly && !noRecon)
+            return ToolChoice.Auto();
 
-        var allowed = _kernel.Plugins
-            .SelectMany(p => p)
-            .Where(f => ToolPolicy.IsAllowed(f.Name, out _))
-            .Where(f => !excludeVerification || !StepBudget.IsVerificationTool(f.Name))
-            .ToList();
+        // 过滤规则抽在 ToolTightening 里：TightenedChoice 要按收紧后的**真实结果**判断是否空表，
+        // E2E 也要能断言同一份规则（在测试里另抄一遍 Where 链，迟早与实现漂移）。
+        var allowed = ToolTightening.Filter(
+            _tools.Plugins.SelectMany(p => p), ToolPolicy,
+            excludeVerification, writeOnly, verifyOnly, noRecon);
 
+        // 一个工具都不允许：只发占位工具 + none。旧写法 ToolChoice.None() 不带函数列表时
+        // 会解析成**整个工具表**（几十个 Schema），等于白占输入预算还自相矛盾。
         return allowed.Count == 0
-            ? FunctionChoiceBehavior.None()
-            : FunctionChoiceBehavior.Auto(allowed, autoInvoke: false);
+            ? ToolChoice.None(Array.Empty<ToolFunction>())
+            : ToolChoice.Auto(allowed);
+    }
+
+    /// <summary>
+    /// 为「这一轮临时收紧」拼一次请求；**收紧后一个工具都不剩时返回 null**，调用方据此保持原工具集。
+    ///
+    /// 落盘轮、侦察只写轮、侦察禁读轮、验证强制轮都只管「这一轮只剩这一类」，而这一类可能恰好
+    /// 被只读/计划模式拦着、或被允许清单排除——此时拼出来的是一张**空表**：模型白等一次请求，
+    /// 下批计数还在，于是隔三差五再发一张空表（实测 20261124-161754 的强制验证轮就是这么空的）。
+    /// 空表只应出现在「本来就没有工具可发」的收尾轮，那时走 <see cref="ChatRequestOptions.TextOnly"/>。
+    ///
+    /// 判据用**收紧后的真实工具表**，不另写一套「哪些模式会拦写类工具」的推测——
+    /// 那种推测每加一种策略就要补一处，漏掉的后果正是上面这张空表。
+    /// </summary>
+    private ChatRequestOptions? TightenedChoice(
+        bool writeOnly = false, bool verifyOnly = false, bool noRecon = false)
+    {
+        var choice = BuildToolChoice(writeOnly: writeOnly, verifyOnly: verifyOnly, noRecon: noRecon);
+        if (choice.Functions is { Count: 0 }) return null;
+        return new ChatRequestOptions
+        {
+            ToolChoice = choice,
+            Tools = _tools,
+            Temperature = _settings.Temperature,
+            MaxTokens = _settings.MaxTokens,
+        };
     }
 
     /// <summary>把工具调用参数序列化成 JSON 传给钩子（AGENT_TOOL_ARGS）。</summary>
@@ -1821,7 +3160,7 @@ public sealed partial class AgentService
         if (!Hooks.HasHooks) return;
         var output = await Hooks.RunPostAsync(call.FunctionName ?? "", SerializeCallArguments(call), resultText, ct);
         if (output.Length > 0)
-            Console.WriteLine($"~ 钩子 {call.FunctionName}: {SummarizeHookOutput(output)}");
+            Console.WriteLine(CommandOutput.Hint($"钩子 {call.FunctionName}: {SummarizeHookOutput(output)}"));
     }
 
     /// <summary>钩子输出压成一行日志（首行 + 截断），避免多行输出打乱进度显示。</summary>
@@ -1836,10 +3175,12 @@ public sealed partial class AgentService
     /// 有 diff/确认提示的输出型工具（write/append/delete）若同时用 \r 动态刷新会互相覆盖，
     /// 因而仅对安静工具启用动态计时。
     /// </summary>
-    private static bool IsQuietCall(FunctionCallContent call)
+    private bool IsQuietCall(FunctionCallContent call)
         // 契约写在工具方法上的 [ToolContract(..., Quiet = true)]，新增工具时不必回来改这里。
         // 未登记的工具一律视为不安静（静态打印，缩短路径）。
-        => ToolContracts.IsQuiet(call.FunctionName);
+        // 运行时动态包装的工具（MCP）不在编译期契约表里，静默与否由 ToolFunction.Quiet 声明。
+        => ToolContracts.IsQuiet(call.FunctionName)
+           || (_tools.TryGetFunction(call.PluginName, call.FunctionName, out var fn) && fn.Quiet);
 
     /// <summary>
     /// 轮末改动汇总：只取本轮新增（编号 &gt; 轮首快照）的文件改动，把 workspace/changes 事件
@@ -1952,6 +3293,18 @@ public sealed partial class AgentService
                 return $"查找文件 {Quote(pat)}";
         }
 
+        if (call.FunctionName == "strings")
+        {
+            var target = Arg(call, "path");
+            if (!string.IsNullOrWhiteSpace(target))
+            {
+                var from = Arg(call, "offset");
+                return string.IsNullOrWhiteSpace(from)
+                    ? $"提取字符串 {Quote(target)}"
+                    : $"提取字符串 {Quote(target)}（从 0x{from}）";
+            }
+        }
+
         if (call.FunctionName == "repo_overview")
         {
             var where = Arg(call, "path");
@@ -1972,6 +3325,18 @@ public sealed partial class AgentService
 
         if (call.FunctionName == "todo_write" || call.FunctionName == "todo_read")
             return call.FunctionName == "todo_read" ? "读取任务清单" : "更新任务清单";
+
+        // 单项改状态：把「哪一项 → 什么状态」显示出来，否则调用行只有一句「标记任务清单」，
+        // 翻日志时看不出这一步改的是哪条（target 可能是序号也可能是内容片段）。
+        if (call.FunctionName == "todo_mark")
+        {
+            var target = Arg(call, "target");
+            var status = Arg(call, "status");
+            if (string.IsNullOrWhiteSpace(target)) return "标记任务清单";
+            return string.IsNullOrWhiteSpace(status)
+                ? $"标记任务清单 {Quote(target)}"
+                : $"标记任务清单 {Quote(target)} 为 {status}";
+        }
 
         // 跨轮目标：避免调用行把整段 objective / blockedReason 直接刷出来
         if (call.FunctionName == "get_goal") return "读取目标";
@@ -2169,6 +3534,13 @@ public sealed partial class AgentService
             var name = Arg(call, "name");
             return name is { Length: > 0 } ? $"移除MCP {Quote(name)}" : "移除MCP";
         }
+
+        // MCP 工具（运行时包装，没有上面的专用文案）：一律显示「调用 <插件> 的 <函数>」。
+        // 来历（实测会话 20261207-143528）：MasterGo 取图/读选中图层时终端整段静止，
+        // 用户以为工具死了。旧回退把第一个参数（projectDir=E:\...）当目标显示，看不出在做什么；
+        // 函数名（get_selection_node / get_screenshot）才是用户关心的。
+        if (!string.IsNullOrWhiteSpace(call.PluginName))
+            return $"调用 {call.PluginName} 的 {call.FunctionName}";
 
         // 其它函数：列出参数摘要
         if (call.Arguments is { Count: > 0 })

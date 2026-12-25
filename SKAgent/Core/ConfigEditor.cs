@@ -10,7 +10,7 @@ namespace SKAgent.Core;
 /// <c>/config</c> 的纯逻辑：查看当前生效值、把单个键写进/删出设置文件。
 ///
 /// 设计要点：
-///   - **键名以 <see cref="AgentSettings"/> 的可覆盖字段为准**（大小写不敏感，排除 ProjectRoot），
+///   - **键名以 <see cref="AgentSettings"/> 的可覆盖字段为准**（大小写不敏感），
 ///     与分层设置共用同一份清单，不会出现「/config 能设、设置层不认」的漂移；
 ///   - **只改目标键，保留其它键与原文包裹形式**（<c>{"AgentSettings": {...}}</c>）；
 ///   - 值按目标字段类型强转：字符串原样、字符串数组按逗号/空白切分、其余按 JSON 解析
@@ -30,12 +30,13 @@ public static class ConfigEditor
         new("FallbackModel", "备用模型（主模型不可用时）"),
         new("BaseUrl", "网关地址"),
         new("MaxToolSteps", "单轮工具步数上限"),
-        new("MaxContextTokens", "上下文压缩阈值（估算单位）"),
+        new("MaxContextTokens", "上下文压缩阈值（token，按真实用量校准）"),
         new("UseStreaming", "流式输出"),
         new("RenderMarkdown", "终端 Markdown 渲染"),
         new("ApprovalMode", "文件审批模式 ask|auto|deny"),
         new("PathAccessMode", "越界路径授权 ask|auto|deny"),
         new("ApproveFileChanges", "改已有文件前确认"),
+        new("PlanConfirmMode", "展示计划后是否等确认 auto|ask"),
         new("ReadOnlyMode", "只读模式（禁写类工具）"),
         new("MaxBudgetUsd", "会话费用上限（美元，0=不限）"),
         new("AllowedTools", "工具白名单（空=不限制）"),
@@ -58,6 +59,7 @@ public static class ConfigEditor
     private static readonly JsonSerializerOptions ReadOptions = new()
     {
         PropertyNameCaseInsensitive = true,
+        TypeInfoResolver = AppJsonContext.Default,
     };
 
     private static readonly JsonSerializerOptions WriteOptions = new()
@@ -123,7 +125,7 @@ public static class ConfigEditor
         var targetKey = existing ?? property.Name;
         if (existing is not null)
             root.Remove(existing);
-        root[targetKey] = JsonSerializer.SerializeToNode(value, property.PropertyType, ReadOptions);
+        root[targetKey] = JsonSerializer.SerializeToNode(value, ReadOptions.GetTypeInfo(property.PropertyType));
         newJson = Serialize(root, wrapped);
         return true;
     }
@@ -208,7 +210,7 @@ public static class ConfigEditor
         // 先按 JSON 字面量解析（true / 42 / ["a"]），再试带引号的字符串形式
         if (TryDeserialize(trimmed, type, out var value))
             return value;
-        if (TryDeserialize(JsonSerializer.Serialize(trimmed), type, out value))
+        if (TryDeserialize(JsonSerializer.Serialize(trimmed, AppJsonContext.Default.String), type, out value))
             return value;
 
         throw new FormatException($"值 “{raw}” 无法转换为 {FriendlyType(type)}");
@@ -218,7 +220,7 @@ public static class ConfigEditor
     {
         try
         {
-            value = JsonSerializer.Deserialize(json, type, ReadOptions);
+            value = JsonSerializer.Deserialize(json, ReadOptions.GetTypeInfo(type));
             return true;
         }
         catch (JsonException)

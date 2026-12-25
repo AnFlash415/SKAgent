@@ -93,17 +93,19 @@ public static class BashesCommand
     public static string Format(IReadOnlyList<BackgroundCommandRegistry.Snapshot>? entries)
     {
         if (entries is null || entries.Count == 0)
-            return "当前没有后台命令。";
+            return CommandOutput.Hint("当前没有后台命令。");
 
         var sb = new StringBuilder();
-        sb.AppendLine($"后台命令 {entries.Count} 个（停止: /bashes stop <PID>，读日志: /bashes read <PID>）：");
+        sb.AppendLine(CommandOutput.Head($"后台命令 {entries.Count} 个（停止: /bashes stop <PID>，读日志: /bashes read <PID>）："));
         foreach (var s in entries)
         {
             var state = s.Running
                 ? "运行中"
                 : s.ExitCode is { } code ? $"已退出（退出码 {code}）" : "已退出";
-            sb.AppendLine($"  PID {s.Pid} [{state}] 启动于 {s.StartedAt:HH:mm:ss}  命令: {Truncate(s.Command, 120)}");
-            sb.AppendLine($"      日志: {s.LogPath}");
+            // 标题 + `  - ` 条目 + 续行：与任务清单/交付物清单/本轮改动同一套缩进树。
+            sb.AppendLine(CommandOutput.Detail($"- PID {s.Pid} [{state}] 启动于 {s.StartedAt:HH:mm:ss}  命令: {Truncate(s.Command, 120)}"));
+            // 续行对齐到条目正文列（`  - ` 之后），与任务清单的折行续行同一口径。
+            sb.AppendLine(CommandOutput.Detail($"  日志：{s.LogPath}"));
         }
         return sb.ToString().TrimEnd();
     }

@@ -3,10 +3,7 @@ using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
 using System.Threading;
-using Microsoft.Extensions.DependencyInjection;
-using Microsoft.SemanticKernel;
-using Microsoft.SemanticKernel.ChatCompletion;
-using Microsoft.SemanticKernel.Connectors.OpenAI;
+using SKAgent.Llm;
 using SKAgent.Plugins;
 
 namespace SKAgent.Core;
@@ -14,21 +11,75 @@ namespace SKAgent.Core;
 /// <summary>
 /// 会话 Agent 服务：负责与模型的对话循环、技能注入、工具自动调用与命令处理。
 /// 核心逻辑与 UI 分离，Program.cs 只负责组装与启动。
-/// 使用 CreateAsync 工厂创建（Kernel 构建可能异步连接 MCP 服务器）。
+/// 使用 CreateAsync 工厂创建（ToolRegistry 构建可能异步连接 MCP 服务器）。
 /// </summary>
 public sealed partial class AgentService : IAsyncDisposable
 {
     /// <summary>慢速工具动态计时的“快慢分流”阈值：低于此毫秒数的调用走静态显示，≥此值启用 \r 动态刷新。</summary>
     private const int DynamicLiveMs = 1000;
 
+    /// <summary>
+    /// 工具参数的 JSON 反序列化选项：<b>属性名大小写不敏感</b>。
+    /// <para>
+    /// <see cref="JsonSerializerOptions"/> 不指定时，<c>System.Text.Json</c> 默认<b>属性名大小写敏感</b>。
+    /// 模型把 <c>oldText</c> 写成 <c>OldText</c>（或反过来）时不会报错，而是把这个属性静默绑成默认值
+    /// （实测：小写 <c>oldText/newText</c> 全部变成空串）——绑定器（见 <c>Llm/ToolBinding.cs</c>）因此
+    /// 默认大小写不敏感。在 <c>edit_file</c> 上表现就是
+    /// 「编辑未应用（整批拒绝，文件未修改）: 存在空的 oldText」——一个看不出真实原因的错误，
+    /// 模型只能原样重试。统一在这里指定一次，所有插件的结构化参数（List&lt;T&gt;/嵌套对象）都受益。
+    /// </para>
+    /// </summary>
+    internal static readonly JsonSerializerOptions ToolJsonOptions = new()
+    {
+        PropertyNameCaseInsensitive = true,
+        TypeInfoResolver = AppJsonContext.Default,
+    };
+
+    /// <summary>统一以 <see cref="ToolJsonOptions"/> 注册插件（不要再用 <c>ToolPlugin.FromObject</c> 的默认选项）。</summary>
+    private static void AddPlugin<T>(ToolRegistry tools, T instance) where T : class
+        => tools.Plugins.Add(ToolPlugin.FromObject(instance, ToolJsonOptions));
+
+    /// <summary>
+    /// 远程访问插件的注册形态：<see cref="AgentSettings.WebSearchEndpoint"/> 未配置（null/空白）时
+    /// **不注册 web_search**，只保留 http_get / http_post / web_fetch。
+    ///
+    /// 实测会话 20261215-173934 17:49:27：模型看得到 web_search 就拿它搜——每次只拿回一句
+    /// 「搜索未配置」，白烧一步并换着关键词重试。工具表里没有它，模型才不会去调；系统提示的
+    /// 【工具契约】按实际注册的工具生成（见 ToolPromptCatalog），也一起消失。
+    /// <see cref="WebPlugin"/> 本身仍保留 web_search（未配置时返回配置指引），供直接构造/E2E 使用。
+    /// </summary>
+    internal static ToolPlugin CreateWebPluginTools(AgentSettings st)
+    {
+        // 搜索令牌只从环境变量读，避免把密钥写进 appsettings.json 或会话记录。
+        var searchApiKey = string.IsNullOrWhiteSpace(st.WebSearchApiKeyEnv)
+            ? null
+            : Environment.GetEnvironmentVariable(st.WebSearchApiKeyEnv.Trim());
+        var plugin = ToolPlugin.FromObject(new WebPlugin(
+            st.WebTimeoutSeconds, st.WebAllowedDomains, st.WebBlockedDomains,
+            st.WebBlockPrivateAddresses, st.WebCacheMinutes,
+            st.WebSearchEndpoint, searchApiKey), ToolJsonOptions);
+        if (!string.IsNullOrWhiteSpace(st.WebSearchEndpoint))
+            return plugin;
+        return new ToolPlugin(plugin.Name, plugin.Description,
+            plugin.Where(f => !f.Name.Equals("web_search", StringComparison.OrdinalIgnoreCase)));
+    }
+
+    /// <summary>
+    /// 脚本目录下统一收纳资产的子目录名：<c>.skagent/{Agents,Commands,Knowledge,Skills,Tool}</c>。
+    /// 注意与另外两个同名目录区分：<c>~/.skagent</c> 是**用户运行时状态**（会话/检查点/知识库），
+    /// <c>&lt;WorkingRoot&gt;/.skagent</c> 是**项目配置与包管理账本**（settings.json 等），
+    /// 这里的 <c>&lt;ScriptRoot&gt;/.skagent</c> 是**随程序走的资产**（可执行工具、技能、命令定义）。
+    /// </summary>
+    internal const string AssetDirName = ".skagent";
+
     private readonly AgentSettings _settings;
-    private readonly Kernel _kernel;
-    private readonly IChatCompletionService _chat;
-    private readonly ModelAwareChatCompletionService _modelAwareChat;
+    private readonly ToolRegistry _tools;
+    private readonly ChatClient _chat;
     private readonly ChatHistory _history;
     private readonly SessionStore _sessions;
     private readonly ToolRegistryPlugin _toolPlugin;
     private bool _sessionResumed;
+    private bool _jobLifecycleSubscribed;
 
     /// <summary>会话事件脊柱的轮次/步数编号（续聊时从已加载记录恢复；步内编号每轮重置）。</summary>
     private int _turnCounter;
@@ -75,29 +126,43 @@ public sealed partial class AgentService : IAsyncDisposable
     {
         var text = PendingWorkspaceSummary;
         PendingWorkspaceSummary = null;
-        if (!string.IsNullOrEmpty(text))
-            Console.WriteLine("\n" + text);
+        if (string.IsNullOrEmpty(text)) return;
+        // 轮末改动汇总是一段独立的元信息：与正文之间空一行（OutputRhythm 负责去重）。
+        OutputRhythm.Begin(BlockKind.Meta);
+        Console.WriteLine(text);
     }
 
     /// <summary>
     /// 轮末推荐下一步（Program 在交互终端预填到输入框；不值得推荐时返回 null）。
-    /// 只看本轮工具轨迹，不调模型：验证失败 → 先修错；有失败 → 换方法；改过文件未验证 →
-    /// 跑构建测试；已改且已验证 → 交付前自检。提示里点名本轮改过的文件/失败的工具，
-    /// 并按轮换序号换说法，避免每次任务结束都是同一句。规则见 <see cref="PromptSuggestion"/>。
+    /// 只看本轮工具轨迹与任务清单，不调模型：验证失败 → 先修错；清单还有未完成项 →
+    /// 接着做下一项；最后一个调用就失败 → 换方法；改了文件没验证/验证后又改 → 重新验证；
+    /// 都没有就**不推荐**。轮换序号保证同类结果连续出现时换一种说法。
+    /// 规则见 <see cref="PromptSuggestion"/>，事实来源见 <see cref="TurnToolLedger"/>。
     /// </summary>
     public string? SuggestFollowUp()
     {
-        var failedTools = FailedTurnTools(_turnToolOutcomes);
-        var verificationFailed = failedTools.Any(PromptSuggestion.IsVerificationTool);
-        var verified = !verificationFailed && _turnToolNames.Any(PromptSuggestion.IsVerificationTool);
-        var context = new PromptSuggestionContext(
-            _lastTurnHadToolCalls,
-            failedTools.Count > 0,
-            verificationFailed,
-            verified,
-            LastTurnChangedPaths,
-            failedTools,
-            _suggestionVariation++);
+        // 用户刚选择「沟通讨论 / 先别动 / 取消确认」：下一句由用户说，任何推荐都会抢在他的话前面。
+        if (StopSignal.IsRequested) return null;
+
+        var todo = NextUnfinishedTodo();
+        var context = new PromptSuggestionContext
+        {
+            HadToolCalls = _lastTurnHadToolCalls,
+            VerificationFailed = _turnLedger.VerificationFailed,
+            FailedVerificationTool = _turnLedger.LastFailedVerificationTool,
+            // 只有「最后一个调用就失败、且之后没有验证翻绿」才算还卡着：
+            // 失败之后模型又绕过去了、或代码已经构建通过，都不再提——那正是本次会话的噪音来源。
+            LastCallFailed = _turnLedger.LastCallFailed,
+            LastFailedTool = _turnLedger.LastFailedTool,
+            Verified = _turnLedger.HasVerified,
+            ChangedAfterVerify = _turnLedger.ChangedAfterVerify,
+            ChangedFiles = LastTurnChangedPaths,
+            UnfinishedTodos = todo.Count,
+            NextTodo = todo.Next,
+            // 模型最后一句是在反问用户：它在等人拍板，这时推荐什么都是多余的。
+            ReplyAsksUser = StatusQueryNudge.EndsWithQuestion(LastReplyText),
+            Variation = _suggestionVariation++,
+        };
 
         var suggestion = PromptSuggestion.Build(context);
         // 连续两轮状态完全相同（同一批文件、同样通过验证）时，轮换序号已能换说法；
@@ -111,37 +176,37 @@ public sealed partial class AgentService : IAsyncDisposable
     }
 
     /// <summary>
-    /// 记录本轮某个工具的最新结果（工具名 → 是否失败）。
-    /// **最后一次结果覆盖之前的结果**：先失败、后来重试成功时失败标记会被撤掉，
-    /// 轮末推荐就不会再对已经修好的问题说「继续处理刚才失败的 X」。
+    /// 任务清单上还剩几项、下一项是什么（供轮末推荐点名）。
+    /// 下一项优先取标着 in_progress 的那条，其次取第一条 pending——与中区面板「还要做什么优先」同一口径。
+    /// 清单为空或已全部完成时返回 (0, null)。
     /// </summary>
-    internal static void RecordTurnToolOutcome(
-        Dictionary<string, bool> outcomes, string? toolName, bool failed)
+    private (int Count, string? Next) NextUnfinishedTodo()
     {
-        var name = (toolName ?? "").Trim();
-        if (name.Length == 0) return;
-        outcomes[name] = failed;
-    }
+        var items = Todos?.Items;
+        if (items is not { Count: > 0 }) return (0, null);
 
-    /// <summary>本轮仍未解决的失败工具名（去重、按名称排序；轮末推荐与 E2E 断言共用）。</summary>
-    internal static List<string> FailedTurnTools(IReadOnlyDictionary<string, bool> outcomes)
-        => outcomes.Where(kv => kv.Value)
-            .Select(kv => kv.Key)
-            .OrderBy(n => n, StringComparer.OrdinalIgnoreCase)
+        var unfinished = items
+            .Where(t => Plugins.TodoPlugin.NormalizeStatus(t.Status) != "completed")
             .ToList();
+        if (unfinished.Count == 0) return (0, null);
+
+        var next = unfinished.FirstOrDefault(t => Plugins.TodoPlugin.NormalizeStatus(t.Status) == "in_progress")
+                   ?? unfinished[0];
+        return (unfinished.Count, next.Content);
+    }
 
     /// <summary>当前生效的模型名（`/model` 可切换；只影响之后的请求）。</summary>
     public string CurrentModel
     {
-        get => _modelAwareChat.CurrentModel;
-        private set => _modelAwareChat.CurrentModel = value;
+        get => _chat.CurrentModel;
+        private set => _chat.CurrentModel = value;
     }
 
     /// <summary>配置里的默认模型（`/model default` 切回这里）。</summary>
-    public string DefaultModel => _modelAwareChat.DefaultModel;
+    public string DefaultModel => _chat.DefaultModel;
 
     /// <summary>会话级 token 用量累计（网关返回的真实 usage，所有模型调用都计入）。</summary>
-    public TokenUsageTracker Tokens => _modelAwareChat.Usage;
+    public TokenUsageTracker Tokens => _chat.Usage;
 
     /// <summary>最近一轮对话的 token 用量（含本轮所有模型调用：工具循环、压缩摘要等）。</summary>
     public TokenUsage LastTurnUsage { get; private set; }
@@ -176,6 +241,13 @@ public sealed partial class AgentService : IAsyncDisposable
     /// </summary>
     public Func<string?>? TryTakePendingUserInput { get; set; }
 
+    /// <summary>
+    /// 队首是否已有用户开口的普通消息（**只看不取**，由 Program.cs 接到同一条通道）。
+    /// 给 <c>show_intent</c> 用：计划默认展示即继续，但用户可能正是在那一刻开口纠正，
+    /// 这时按计划往下推就是错的（见 <see cref="Plugins.IntentionPlugin.PendingUserInput"/>）。
+    /// </summary>
+    public Func<bool>? HasPendingUserInput { get; set; }
+
     /// <summary>门户文本：技能清单注入系统提示。</summary>
     public string SkillsDescription { get; private set; } = "";
 
@@ -184,6 +256,15 @@ public sealed partial class AgentService : IAsyncDisposable
 
     /// <summary>门户文本：知识库分类清单注入系统提示（Agent 先检索再干活）。</summary>
     public string KnowledgeDescription { get; private set; } = "（知识库加载中...）";
+
+    /// <summary>
+    /// 门户文本：跨项目索引注入系统提示（本机其他项目做过什么，能直接复用就不要再摸索）。
+    /// 空串表示没有其他项目或索引不可用，此时不注入该节。
+    /// </summary>
+    public string ProjectIndexDescription { get; private set; } = "";
+
+    /// <summary>跨项目索引目录（坐标卡存放处，见 <see cref="ProjectIndex"/>）。</summary>
+    public string ProjectIndexDir { get; }
 
     /// <summary>自己脚本的目录（SKAgent 项目所在目录，即 Agent 自身的“家”）。</summary>
     public string ScriptRoot { get; }
@@ -234,13 +315,37 @@ public sealed partial class AgentService : IAsyncDisposable
     public ToolPolicy ToolPolicy { get; }
 
     /// <summary>
-    /// 任务清单插件的实例（与 Kernel 里注册的是同一个）。<c>/todos</c> 直接读它，
+    /// 任务清单插件的实例（与 ToolRegistry 里注册的是同一个）。<c>/todos</c> 直接读它，
     /// 不经过模型——模型调 <c>todo_read</c> 也会看到同一份进程内清单。
     /// </summary>
     public TodoPlugin? Todos { get; internal set; }
 
     /// <summary>
-    /// 跨轮目标存储（与 Kernel 里注册的 GoalPlugin 共用同一实例）。<c>/goal</c> 直接操作它；
+    /// 用户已确认的决策簿（与 ToolRegistry 里的 <see cref="Plugins.ClarifyPlugin"/> 共用同一实例）。
+    /// <para>
+    /// 它有两道载体：系统提示的【用户已确认的决策】分节（每次请求都看得到）与摘要尾部的
+    /// <c>&lt;decisions&gt;</c> 块（压缩后由程序重新渲染）。实测会话 20261112-083427：
+    /// 用户通过 <c>ask_questions</c> 明确否掉了定时任务，答案却随压缩消失，模型最后照着
+    /// 旧结论实现了用户否掉的 <c>BackgroundService</c>——根因是答案没有任何确定性载体。
+    /// </para>
+    /// </summary>
+    public DecisionLog Decisions { get; internal set; } = new();
+
+    /// <summary>
+    /// 本轮叫停信号（与 <see cref="Plugins.ClarifyPlugin"/>、<see cref="Plugins.IntentionPlugin"/>、
+    /// <see cref="Plugins.FileSystemPlugin"/> 共用同一实例）。工具在用户选「先别动 / 沟通讨论」时置位，
+    /// 工具循环在那一批之后直接结束本轮——回执文字拦不住模型，只有程序能让它停。
+    /// </summary>
+    internal TurnStopSignal StopSignal { get; private set; } = new();
+
+    /// <summary>
+    /// 意图展示插件（与 ToolRegistry 里注册的是同一实例）。主循环在用户发来新消息时调
+    /// <see cref="IntentionPlugin.OnUserMessage"/>，让「先别动」只管到用户再开口为止。
+    /// </summary>
+    internal IntentionPlugin? Intentions { get; set; }
+
+    /// <summary>
+    /// 跨轮目标存储（与 ToolRegistry 里注册的 GoalPlugin 共用同一实例）。<c>/goal</c> 直接操作它；
     /// 每次变更都会通过 <c>goal/change</c> 事件落盘，续聊时严格回放还原。
     /// </summary>
     public GoalStore Goals { get; }
@@ -251,15 +356,13 @@ public sealed partial class AgentService : IAsyncDisposable
     /// <summary>本轮是否执行过至少一次工具调用（用于判断 goal 轮是否有实际进展）。</summary>
     private volatile bool _lastTurnHadToolCalls;
 
-    /// <summary>本轮调用过的工具名（去重；轮末推荐下一步用）。</summary>
-    private readonly HashSet<string> _turnToolNames = new(StringComparer.OrdinalIgnoreCase);
-
     /// <summary>
-    /// 本轮每个工具的最新结果（工具名 → 最后一次调用是否失败）。
-    /// 同一工具先失败、后来重试成功时，失败标记会被最新结果覆盖——轮末推荐据此
-    /// 判断「是否还有没解决的失败」，不会对已经修好的问题提示「继续处理刚才失败的…」。
+    /// 本轮每个工具的最新结果 + 失败/验证/写文件的先后顺序。
+    /// 同一工具先失败后来重试成功时，失败标记会被最新结果覆盖；最后一次失败之后又验证通过的，
+    /// 也不再算「未解决的失败」——轮末推荐据此判断「还有没有真正该做的一件事」，
+    /// 不会对着一个模型早就绕过去的问题说「继续处理刚才失败的…」。见 <see cref="TurnToolLedger"/>。
     /// </summary>
-    private readonly Dictionary<string, bool> _turnToolOutcomes = new(StringComparer.OrdinalIgnoreCase);
+    private readonly TurnToolLedger _turnLedger = new();
 
     /// <summary>推荐下一步的说法轮换序号：同一类结果连续出现时换一句，不总是同一文案。</summary>
     private int _suggestionVariation;
@@ -280,7 +383,11 @@ public sealed partial class AgentService : IAsyncDisposable
     /// </summary>
     private PathAccessMode? _pathAccessBeforeBypass;
 
-    /// <summary>本轮是否执行过至少一次工具调用（轮末推荐下一步用；goal 进展判断也用它）。</summary>
+    /// <summary>
+    /// 本轮是否执行过至少一次工具调用（轮末推荐下一步用）。
+    /// **goal 进展判断不能只看它**——调过工具不等于有进展，还要看有没有一次调用没失败
+    /// （<see cref="TurnToolLedger.AnySucceeded"/>，见 <see cref="CompleteGoalRound"/>）。
+    /// </summary>
     public bool LastTurnHadToolCalls => _lastTurnHadToolCalls;
 
     /// <summary>本轮净改动的文件数（<see cref="EmitWorkspaceChanges"/> 记录；轮末推荐下一步用）。</summary>
@@ -306,10 +413,16 @@ public sealed partial class AgentService : IAsyncDisposable
     public string PluginsPath => Path.Combine(StateDir, "plugins.json");
 
     /// <summary>
-    /// 技能注册表插件实例（与 Kernel 里注册的是同一个）。
-    /// 插件技能根变化时用它热更新，无需重建 Kernel。
+    /// 技能注册表插件实例（与 ToolRegistry 里注册的是同一个）。
+    /// 插件技能根变化时用它热更新，无需重建工具表。
     /// </summary>
     public SkillRegistryPlugin? SkillsPlugin { get; internal set; }
+
+    /// <summary>
+    /// MCP 注册表插件实例（与 ToolRegistry 里注册的是同一个）。<c>/mcp</c> 直接读它的合并清单渲染终端文本，
+    /// 不再从 <c>mcp_list</c> 的 JSON 反序列化——那份 JSON 是给模型的契约，格式随时可能变。
+    /// </summary>
+    public McpRegistryPlugin? McpRegistry { get; internal set; }
 
     /// <summary>
     /// 权限规则持久化文件（<c>&lt;StateDir&gt;/permissions.json</c>）。
@@ -357,7 +470,7 @@ public sealed partial class AgentService : IAsyncDisposable
     public FileSystemPlugin FilePlugin { get; }
 
     /// <summary>
-    /// Git 访问实例：模型侧只用到它的只读 KernelFunction（status/diff/log/show）；
+    /// Git 访问实例：模型侧只用到它的只读 ToolFunction（status/diff/log/show）；
     /// <c>/commit</c> 命令用同一个实例的 <see cref="GitPlugin.ExecuteAsync"/> 执行提交（写操作不暴露给模型）。
     /// </summary>
     public GitPlugin Git { get; }
@@ -365,24 +478,46 @@ public sealed partial class AgentService : IAsyncDisposable
     /// <summary>文件审批策略（ask/auto/deny，/approve 切换）；与 FileSystemPlugin 共用同一实例。</summary>
     public FileApprovalPolicy FileApproval { get; }
 
-    /// <summary>当前要操作的目录（文件/命令插件的访问边界，由 ProjectRoot 解析）。</summary>
+    /// <summary>当前要操作的目录（文件/命令插件的访问边界；按启动时的进程当前目录解析）。</summary>
     public string WorkingRoot { get; }
 
     /// <summary>临时脚本目录（WorkingRoot 下的 .agent-tmp/）：Agent 生成的临时脚本/中间产物放这里，不污染项目；退出时自动清空。</summary>
     public string TempRoot { get; }
 
     /// <summary>
-    /// 运行时状态根目录（会话 / 检查点 / 输入历史 / 权限 / 钩子）。
-    /// 默认在用户级目录（<c>%LOCALAPPDATA%\SKAgent\state\&lt;项目键&gt;</c>），**不在 bin 构建产物里**——
-    /// 构建清理不该删掉用户数据。配置项 <see cref="AgentSettings.StateDir"/> 可改。
+    /// 本机工具链落盘位置（系统提示【本机工具链】分节正文）。启动时算一次：
+    /// 它只随机器变化、不随会话变化，没必要每轮重算。空串 = 未开启或没探到任何一项。
+    /// </summary>
+    public string ToolchainFactsText { get; }
+
+    /// <summary>
+    /// 运行时状态根目录（会话 / 检查点 / 输入历史 / 权限 / 钩子 / 知识库 / 工具登记）。
+    /// 默认在用户级目录 <c>~/.skagent/&lt;项目名&gt;-&lt;路径哈希&gt;/</c>（三个平台统一），
+    /// **不在 bin 构建产物里**——构建清理不该删掉用户数据。
+    /// 旧版本的 <c>%LOCALAPPDATA%\SKAgent\state\…</c> 首次启动会自动复制过来（只复制不删）。
+    /// 配置项 <see cref="AgentSettings.StateDir"/> 可改。
     /// </summary>
     public string StateDir { get; }
 
-    /// <summary>当前已注册到 Kernel 的 MCP 插件名（McpRegistryPlugin 增删时据此增量连接/断开）。</summary>
+    /// <summary>当前已注册到 ToolRegistry 的 MCP 插件名（McpRegistryPlugin 增删时据此增量连接/断开）。</summary>
     private readonly HashSet<string> _mcpPluginNames = new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>当前会话 ID（Sessions/ 下文件名，不含扩展名）。</summary>
     public string SessionId => _sessions.SessionId;
+
+    /// <summary>
+    /// 本次会话开始的时间（进程内，续聊时是续聊那一刻）。<see cref="RecordProjectIndex"/> 用它
+    /// 判断工作目录顶层哪些文件是**这次新写出来的**——脚本直接产出的成品不进
+    /// <see cref="FileChangeJournal"/>（那个只看文件工具的写入），只能按时间扫。
+    /// </summary>
+    private readonly DateTime _sessionStartedAt = DateTime.Now;
+
+    /// <summary>
+    /// 系统提示【当前时间】分节的取值：进程内取一次、整段会话固定（含时区偏移）。
+    /// 每轮重取会让系统提示每轮都变，前缀缓存整段失效；跨天运行的会话日期会停在启动日，
+    /// 这是**刻意**的取舍——稳定性优先，跨天重启即可。
+    /// </summary>
+    private readonly DateTimeOffset _promptNow = DateTimeOffset.Now;
 
     /// <summary>会话标题（首条用户消息压成 ≤30 字）；还没有用户消息时回退会话 ID。</summary>
     public string SessionTitle => _sessions.Title ?? _sessions.SessionId;
@@ -411,20 +546,21 @@ public sealed partial class AgentService : IAsyncDisposable
             ? ""
             : $"本次会话已保存，续聊请运行: SKAgent --resume {sessionId.Trim()}";
 
-    private AgentService(AgentSettings settings, Kernel kernel, string scriptRoot, string skillsRoot, string toolsRoot, string toolsRegistryRoot, string knowledgeRoot, string commandsRoot, string agentsRoot, string outputStylesRoot, string workingRoot, string tempRoot, string stateRoot, string sessionsRoot, IReadOnlyList<SettingsLayers.LayerResult> settingsLayers, FileChangeJournal fileChanges, ModelAwareChatCompletionService modelAwareChat, FileApprovalPolicy fileApproval, FileSystemPlugin filePlugin, GitPlugin git, IReadOnlyList<PluginManifest> plugins, GoalStore goals, GoalDriver goalDriver, string? resumeId = null, bool forkSession = false, bool noSessionPersistence = false)
+    private AgentService(AgentSettings settings, ToolRegistry tools, string scriptRoot, string skillsRoot, string toolsRoot, string toolsRegistryRoot, string knowledgeRoot, string commandsRoot, string agentsRoot, string outputStylesRoot, string workingRoot, string tempRoot, string stateRoot, string sessionsRoot, IReadOnlyList<SettingsLayers.LayerResult> settingsLayers, FileChangeJournal fileChanges, ChatClient chat, FileApprovalPolicy fileApproval, FileSystemPlugin filePlugin, GitPlugin git, IReadOnlyList<PluginManifest> plugins, GoalStore goals, GoalDriver goalDriver, string? resumeId = null, bool forkSession = false, bool noSessionPersistence = false)
     {
         _settings = settings ?? throw new ArgumentNullException(nameof(settings));
         StatusLineTemplate = string.IsNullOrWhiteSpace(settings.StatusLine)
             ? StatusLineFormatter.DefaultTemplate
             : settings.StatusLine.Trim();
-        _kernel = kernel;
+        _tools = tools;
         // 模型感知的聊天服务：/model 切换只改它的 CurrentModel，
         // 主对话/流式/摘要/子代理共用同一实例，不会出现「切了但某环节还用旧模型」。
-        _modelAwareChat = modelAwareChat ?? throw new ArgumentNullException(nameof(modelAwareChat));
-        _chat = _modelAwareChat;
+        _chat = chat ?? throw new ArgumentNullException(nameof(chat));
         _history = [];
+        // 指标/追踪（Meter / ActivitySource "SKAgent"）：订阅事件总线换算耗时，Events.Complete() 时随之退订
+        AgentTelemetry.Observe(Events);
 
-        // 跨轮目标：由 CreateAsync 创建并传进来（Kernel 里的 GoalPlugin 共用同一实例）。
+        // 跨轮目标：由 CreateAsync 创建并传进来（ToolRegistry 里的 GoalPlugin 共用同一实例）。
         // 目标状态在续聊时由 LoadSessionIntoHistory 回放 goal/change 事件恢复（一律 disarmed）。
         Goals = goals ?? throw new ArgumentNullException(nameof(goals));
         GoalDriver = goalDriver ?? throw new ArgumentNullException(nameof(goalDriver));
@@ -434,11 +570,22 @@ public sealed partial class AgentService : IAsyncDisposable
         ToolsRoot = toolsRoot;
         ToolsRegistryRoot = toolsRegistryRoot;
         KnowledgeRoot = knowledgeRoot;
+        // 跨项目索引放状态基目录下（默认 ~/.skagent/_index，与各项目目录平级），
+        // 见 StateRoot.IndexDir 的说明：放进某个项目的状态根就失去「别的项目看得见」的意义了。
+        ProjectIndexDir = StateRoot.IndexDir(workingRoot, settings.StateDir);
         CommandsRoot = commandsRoot;
         AgentsRoot = agentsRoot;
         OutputStylesRoot = outputStylesRoot;
         WorkingRoot = workingRoot;
         TempRoot = tempRoot;
+        // 异常退出兜底（关终端窗口 / taskkill / SIGTERM）：正常退出走 DisposeAsync，
+        // 但那条路在进程被直接干掉时不会执行，临时目录会一直留着。见 TempDirCleanup。
+        _tempCleanupOnExit = TempDirCleanup.Register(tempRoot);
+        // 只算一次：目录布局在会话期间不会变，而这一节每轮都进系统提示（前缀稳定性也靠它不变）。
+        // 关掉 LoadToolchainFacts 只是不做本机扫描；「问工具本人」的命令表与机器无关，始终注入。
+        ToolchainFactsText = settings.LoadToolchainFacts
+            ? ToolchainFacts.BuildCurrent()
+            : ToolchainFacts.Format(new ToolchainFacts.Facts([], [], []));
         StateDir = stateRoot;
         Git = git ?? throw new ArgumentNullException(nameof(git));
         SettingsLayerResults = settingsLayers ?? [];
@@ -451,14 +598,14 @@ public sealed partial class AgentService : IAsyncDisposable
         if (!string.IsNullOrWhiteSpace(settings.OutputStyle)
             && !string.Equals(_outputStyle.Name, settings.OutputStyle.Trim(), StringComparison.OrdinalIgnoreCase))
         {
-            Console.WriteLine($"  [输出风格] 未找到 \"{settings.OutputStyle}\"，已使用 {OutputStyleStore.DefaultName}（/output-style 查看可选风格）。");
+            Console.WriteLine(CommandOutput.Warning($"[输出风格] 未找到 \"{settings.OutputStyle}\"，已使用 {OutputStyleStore.DefaultName}（/output-style 查看可选风格）。"));
         }
 
         // 费用上限依赖 ModelPricing：没有任何单价时算不出费用，上限不会生效——启动就说清楚，
         // 避免用户以为设了预算却在不知不觉中花钱。
         if (settings.MaxBudgetUsd > 0 && settings.ModelPricing.Count == 0)
         {
-            Console.WriteLine("  [费用上限] 未配置 ModelPricing，无法计算费用，--max-budget-usd 不会生效。");
+            Console.WriteLine(CommandOutput.Warning("[费用上限] 未配置 ModelPricing，无法计算费用，--max-budget-usd 不会生效。"));
         }
 
         // 权限：配置基线 + /permissions 持久化增量（合并后生效；文件损坏时退化为只用配置）
@@ -482,8 +629,8 @@ public sealed partial class AgentService : IAsyncDisposable
         // 命名子代理：运行目录/Agents 优先，其次 WorkingRoot 的 .claude/agents（Claude Code 兼容）
         ReloadAgentDefinitions();
 
-        // 外部工具插件（供启动扫描/登记使用，工具清单刷新走 Kernel 内同名实例）。
-        // 可执行文件在 Tool/，登记数据在状态目录——必须与 Kernel 里那份用同样的两个根，
+        // 外部工具插件（供启动扫描/登记使用，工具清单刷新走 ToolRegistry 内同名实例）。
+        // 可执行文件在 Tool/，登记数据在状态目录——必须与 ToolRegistry 里那份用同样的两个根，
         // 否则启动扫描登记进了状态目录、run_tool 却去 Tool/ 找清单。
         _toolPlugin = new ToolRegistryPlugin(toolsRoot, tempRoot, settings.MaxCommandOutputChars, toolsRegistryRoot);
 
@@ -492,7 +639,8 @@ public sealed partial class AgentService : IAsyncDisposable
 
         // 会话持久化：<StateDir>/Sessions（用户级状态目录，不随 bin 构建产物清理）；resumeId 非空则续聊既有会话。
         // --fork-session：把源会话记录复制到新 ID 再继续，原文件不动（可放心对比/回滚）。
-        _sessions = new SessionStore(sessionsRoot, resumeId, forkSession, persist: !noSessionPersistence);
+        _sessions = new SessionStore(sessionsRoot, resumeId, forkSession, persist: !noSessionPersistence,
+            workingRoot: WorkingRoot);
         // 目标每次持久变更都落一条 goal/change（事件溯源）：续聊时按顺序回放即可恢复，
         // 不需要在会话文件里存整份快照，也不会因为并发写覆盖而丢事件。
         Goals.OnChanged += change => _sessions.AppendGoalChange(change);
@@ -500,7 +648,7 @@ public sealed partial class AgentService : IAsyncDisposable
         if (!_sessions.PersistEnabled)
         {
             // 说清楚「这次不留痕」，避免用户之后翻 /sessions 找不到而以为丢了
-            Console.WriteLine($"  [会话] --no-session-persistence：本次运行不落盘（会话 {_sessions.SessionId} 不可 --resume）");
+            Console.WriteLine(CommandOutput.Warning($"[会话] --no-session-persistence：本次运行不落盘（会话 {_sessions.SessionId} 不可 --resume）"));
         }
         if (_sessions.ForkedFrom is { } forkSource)
         {
@@ -520,7 +668,10 @@ public sealed partial class AgentService : IAsyncDisposable
 
         // 后台任务生命周期：job/registered / job/settled 落盘 + 完成通知（忙时排队、空闲时唤醒输入循环）。
         // 进程级共享注册表；DisposeAsync 里 StopAllBackground 之后退订——收尾结算仍落盘，但不再唤醒垂死进程。
+        // 先 -= 再 += 保证同一实例只订阅一次（重复订阅会把同一条通知处理两遍）。
+        BackgroundCommandRegistry.Shared.Lifecycle -= OnJobLifecycle;
         BackgroundCommandRegistry.Shared.Lifecycle += OnJobLifecycle;
+        _jobLifecycleSubscribed = true;
 
         // 技能清单默认占位（首次对话时异步刷新）
         SkillsDescription = "（技能清单加载中...）";
@@ -529,12 +680,16 @@ public sealed partial class AgentService : IAsyncDisposable
         foreach (var s in McpRegistryPlugin.CurrentlyActiveServers())
             _mcpPluginNames.Add(s.Name);
 
+        // 跨项目索引：必须在建系统提示之前算好（续聊路径下面就会 BuildSystemMessage）。
+        // 只读一次：它映的是本机别的项目，会话进行中不会变。
+        RefreshProjectIndexDescription();
+
         // 续聊时把既有会话历史载回 _history
         if (_sessionResumed)
             LoadSessionIntoHistory();
     }
 
-    /// <summary>异步创建 Agent 服务（构建 Kernel 并联接入配置的 MCP 服务器）。</summary>
+    /// <summary>异步创建 Agent 服务（构建 ToolRegistry 并联接入配置的 MCP 服务器）。</summary>
     /// <param name="applyOverrides">
     /// 分层设置应用之后再执行的配置覆盖（命令行参数用；命令行优先级最高）。
     /// 传 <c>null</c> 表示不覆盖。
@@ -574,16 +729,37 @@ public sealed partial class AgentService : IAsyncDisposable
         // 自己脚本的目录：含 SKAgent.csproj 的那一层（用于 WorkingRoot 向上找解决方案根，而非资产存储基准）
         var scriptRoot = ResolveScriptRoot();
 
-        // 当前要操作的目录：显式 ProjectRoot 优先，否则自动向上找解决方案根(.sln/.slnx)
-        // （必须先解析：下面的分层设置正是从 WorkingRoot 下的 .claude/ 读取的）
-        var workingRoot = ResolveWorkingRoot(scriptRoot, settings.ProjectRoot);
+        // 当前要操作的目录：**进程当前目录**（对标 Claude Code，一份安装可被任意项目复用）。
+        // cwd 落在程序自己的脚本树内时视为“没指定”，退回向上探测项目根
+        // （sln(x) / CLAUDE.md / AGENTS.md / .claude / .skagent 任一命中）。
+        // （必须先解析：下面的分层设置正是从 WorkingRoot 下的 .skagent/ 读取的）
+        var workingResolution = ResolveWorkingRootDetailed(scriptRoot, Directory.GetCurrentDirectory());
+        var workingRoot = workingResolution.Path;
+        if (workingResolution.Marker is { } workingMarker)
+            Console.WriteLine(CommandOutput.Hint($"[工作目录] 识别到项目标记 {workingMarker}，工作根: {workingRoot}"));
+
+        // 核心提示词外置文件（SKAgent.md）：六七千字、几十条规则，写在 appsettings.json 里
+        // 每个换行都得写成字面量 \n，改一句话要在整行里数转义（历史上已多次因此弄坏整段提示）。
+        // 这里在「分层设置与命令行覆盖之前」读入 —— 优先级 **文件 < 分层设置 < 命令行**，
+        // 因此 .claude/settings.json 与 --system-prompt 仍然能覆盖文件内容。
+        // 文件缺失/读取失败不算启动失败：回退到配置里的 SystemPrompt。
+        var promptFile = SystemPromptFile.Resolve(null, runtimeDir, scriptRoot);
+        if (SystemPromptFile.Read(promptFile) is { } promptText)
+        {
+            settings.SystemPrompt = promptText;
+            Console.WriteLine(CommandOutput.Hint($"[提示词] 已从 {Path.GetFileName(promptFile)} 载入（{promptText.Length} 字符）"));
+        }
+        else if (promptFile is not null)
+        {
+            Console.WriteLine(CommandOutput.Hint($"[提示词] {Path.GetFileName(promptFile)} 内容为空，回退到 appsettings.json 的 SystemPrompt"));
+        }
 
         // 分层设置：用户 ~/.claude/settings.json → 项目 .claude/settings.json → 本机 .claude/settings.local.json
         // （后者优先；只覆盖文件里写了的字段，基线仍是 appsettings.json）
         // 默认不含用户级（~/.claude/settings.json 通常属于 Claude Code 本体），需 --setting-sources user 显式启用。
         var sources = settingSources ?? SettingsLayers.SettingSources.Default;
         if (settingSources is not null)
-            Console.WriteLine($"  [设置] 启用的层: {SettingsLayers.DescribeSources(sources)}（--setting-sources）");
+            Console.WriteLine(CommandOutput.Hint($"[设置] 启用的层: {SettingsLayers.DescribeSources(sources)}（--setting-sources）"));
         var settingsLayers = SettingsLayers.ApplyAll(settings, workingRoot, sources).ToList();
 
         // --settings <文件>：显式指定的设置层，优先级高于 .claude 两层，
@@ -596,66 +772,56 @@ public sealed partial class AgentService : IAsyncDisposable
         {
             if (!layer.Exists && layer.Error is null)
                 continue; // 没写这两层是常态，不刷屏
-            Console.WriteLine($"  [设置] {SettingsLayers.Describe(layer, workingRoot)}");
+            Console.WriteLine(CommandOutput.Hint($"[设置] {SettingsLayers.Describe(layer, workingRoot)}"));
         }
 
         // 命令行覆盖（-p 模式的 --model / --max-turns / --allowed-tools）：
         // 必须在分层设置之后应用，否则会被 .claude/settings.json 反过来覆盖。
         applyOverrides?.Invoke(settings);
 
-        // 技能目录：优先跟随运行目录（<运行目录>/Skills，csproj 已 CopyToOutputDirectory）；
-        // 若运行目录里没有（如便携拷贝到别的机器）则回退到源码树 Skills
-        var skillsRoot = Path.Combine(runtimeDir, settings.SkillsDir);
-        if (!Directory.Exists(skillsRoot))
-        {
-            var srcSkills = Path.Combine(scriptRoot, settings.SkillsDir);
-            if (Directory.Exists(srcSkills))
-                skillsRoot = srcSkills;
-        }
+        // 提醒开关（DisabledNudges）：必须在建 Agent 之前装配，否则首轮就可能触发一条本该关掉的提醒。
+        // 拼错的名字要显式提示——静默失效会让用户以为关掉了，实际还在响；
+        // 安全类护栏点名关闭同样提示被拒绝（它们不可关闭）。
+        NudgeGate.Configure(settings.DisabledNudges, out var unknownNudges, out var protectedNudges);
+        if (unknownNudges.Count > 0)
+            Console.WriteLine(CommandOutput.Warning(
+                $"[提醒] 不认识的 DisabledNudges 项：{string.Join("、", unknownNudges)}（用 /nudges 查看全部 id）"));
+        if (protectedNudges.Count > 0)
+            Console.WriteLine(CommandOutput.Warning(
+                $"[提醒] 安全类护栏不可关闭，已忽略：{string.Join("、", protectedNudges)}"));
 
-        // 外部工具目录：同样优先跟随运行目录（<运行目录>/Tool），缺失回退源码树 Tool
-        var toolsRoot = Path.Combine(runtimeDir, settings.ToolsDir);
-        if (!Directory.Exists(toolsRoot))
-        {
-            var srcTools = Path.Combine(scriptRoot, settings.ToolsDir);
-            if (Directory.Exists(srcTools))
-                toolsRoot = srcTools;
-        }
-
-        // 自定义斜杠命令目录：与 Skills/Tool 同模式（<运行目录>/Commands），缺失回退源码树
-        var commandsRoot = Path.Combine(runtimeDir, settings.CommandsDir);
-        if (!Directory.Exists(commandsRoot))
-        {
-            var srcCommands = Path.Combine(scriptRoot, settings.CommandsDir);
-            if (Directory.Exists(srcCommands))
-                commandsRoot = srcCommands;
-        }
-
-        // 子代理定义目录：与 Skills/Tool/Commands 同模式（<运行目录>/Agents），缺失回退源码树
-        var agentsRoot = Path.Combine(runtimeDir, settings.AgentsDir);
-        if (!Directory.Exists(agentsRoot))
-        {
-            var srcAgents = Path.Combine(scriptRoot, settings.AgentsDir);
-            if (Directory.Exists(srcAgents))
-                agentsRoot = srcAgents;
-        }
-
-        // 输出风格目录：内置风格在代码里，这里只定位自定义风格（目录不存在也正常）
-        var outputStylesRoot = Path.Combine(runtimeDir, settings.OutputStylesDir);
+        // 五类资产目录（技能 / 外部工具 / 命令 / 子代理 / 输出风格）统一按 ResolveAssetDir 的优先级解析：
+        // ① <运行目录>/.skagent/<名字>（新布局：随构建/发布拷贝，脚本目录不再被五个同级文件夹占满）
+        // ② <脚本目录>/.skagent/<名字>（新布局的源码树副本）
+        // ③ <运行目录>/<名字> ④ <脚本目录>/<名字>（旧布局）——四层都留，老安装与便携拷贝都能照常用。
+        var skillsRoot = ResolveAssetDir(runtimeDir, scriptRoot, settings.SkillsDir);
+        var toolsRoot = ResolveAssetDir(runtimeDir, scriptRoot, settings.ToolsDir);
+        var commandsRoot = ResolveAssetDir(runtimeDir, scriptRoot, settings.CommandsDir);
+        var agentsRoot = ResolveAssetDir(runtimeDir, scriptRoot, settings.AgentsDir);
+        var outputStylesRoot = ResolveAssetDir(runtimeDir, scriptRoot, settings.OutputStylesDir);
 
         // 运行时状态目录（会话 / 检查点 / 输入历史 / 权限 / 钩子）：默认在**用户级目录**，
         // 不放在 bin 输出目录里——那是构建产物，dotnet clean / 删 bin 会连用户数据一起清掉。
         var stateRoot = StateRoot.Resolve(workingRoot, settings.StateDir);
         var sessionsRoot = Path.Combine(stateRoot, StateRoot.SessionsDirName);
 
-        // 一次性迁移：把旧版本留在 bin/**/Sessions 的会话与检查点复制过来（只复制、不删旧文件）。
-        // --no-session-persistence 不落盘，连状态目录都不建。
+        // --no-session-persistence 不落盘，连状态目录都不建（下面两处迁移都跳过）。
         if (!noSessionPersistence)
         {
+            // 一次性迁移：旧默认状态目录（%LOCALAPPDATA%\SKAgent\state\<键>）整体复制到 ~/.skagent/<键>。
+            // 会话/检查点/知识库/工具登记/权限/钩子都在里面，不迁的话升级后等于全部失联。
+            // 只复制、不删旧文件。
+            var legacyStateRoot = StateRoot.LegacyDefaultStateRoot(workingRoot);
+            var stateMigrated = StateRoot.MigrateLegacyStateRoot(legacyStateRoot, stateRoot,
+                msg => Console.WriteLine(CommandOutput.Hint($"[状态] {msg}")));
+            if (stateMigrated > 0)
+                Console.WriteLine(CommandOutput.Success($"[状态] 已从旧位置迁移 {stateMigrated} 个文件到 {stateRoot}（旧文件保留未删）"));
+
+            // 一次性迁移：把更早的 <运行目录>/Sessions（bin/**/Sessions）会话与检查点也复制过来。
             var migrated = StateRoot.MigrateLegacySessions(sessionsRoot, runtimeDir,
-                msg => Console.WriteLine($"  [状态] {msg}"));
+                msg => Console.WriteLine(CommandOutput.Hint($"[状态] {msg}")));
             if (migrated.Count > 0)
-                Console.WriteLine($"  [状态] 已从旧位置迁移 {migrated.Count} 个会话到 {sessionsRoot}（旧文件保留未删）");
+                Console.WriteLine(CommandOutput.Success($"[状态] 已从旧位置迁移 {migrated.Count} 个会话到 {sessionsRoot}（旧文件保留未删）"));
         }
 
         // 一次性迁移：MCP 登记清单原来写在运行目录的 Tool/mcp.json（dotnet clean / 重装二进制就没了），
@@ -663,24 +829,30 @@ public sealed partial class AgentService : IAsyncDisposable
         var mcpRegistryRoot = Path.Combine(stateRoot, "mcp");
         if (StateRoot.MigrateLegacyFile(Path.Combine(toolsRoot, McpRegistryPlugin.RegistryFile),
                 Path.Combine(mcpRegistryRoot, McpRegistryPlugin.RegistryFile),
-                msg => Console.WriteLine($"  [状态] {msg}")))
-            Console.WriteLine($"  [状态] 已把 MCP 登记清单从 Tool/ 迁移到 {mcpRegistryRoot}（旧文件保留未删）");
+                msg => Console.WriteLine(CommandOutput.Hint($"[状态] {msg}"))))
+            Console.WriteLine(CommandOutput.Success($"[状态] 已把 MCP 登记清单从 Tool/ 迁移到 {mcpRegistryRoot}（旧文件保留未删）"));
 
         // 知识库：note_knowledge 沉淀的是**运行时积累的用户经验**，和会话一样属于用户数据，
         // 不能放运行目录（dotnet clean / 重装二进制会连经验一起清掉）。放状态根下的 knowledge/。
-        // 旧版本放在 <运行目录>/Knowledge（或源码树），首次启动把里面的 .md 复制过来（只复制不删）。
+        // 旧版本放在 <运行目录>/Knowledge（或源码树，或新布局的 <脚本目录>/.skagent/Knowledge），
+        // 首次启动把里面的 .md 复制过来（只复制不删）。
         var knowledgeRoot = Path.Combine(stateRoot, "knowledge");
         Directory.CreateDirectory(knowledgeRoot);
-        var legacyKnowledgeDirs = new[] { Path.Combine(runtimeDir, settings.KnowledgeDir), Path.Combine(scriptRoot, settings.KnowledgeDir) }
+        var legacyKnowledgeDirs = new[]
+            {
+                Path.Combine(scriptRoot, AssetDirName, settings.KnowledgeDir),
+                Path.Combine(runtimeDir, settings.KnowledgeDir),
+                Path.Combine(scriptRoot, settings.KnowledgeDir),
+            }
             .Where(d => !string.Equals(Path.GetFullPath(d), Path.GetFullPath(knowledgeRoot), StringComparison.OrdinalIgnoreCase))
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .ToList();
         var knowledgeMigrated = 0;
         foreach (var legacy in legacyKnowledgeDirs)
             knowledgeMigrated += StateRoot.MigrateLegacyDirectory(legacy, knowledgeRoot, "*.md",
-                msg => Console.WriteLine($"  [状态] {msg}"));
+                msg => Console.WriteLine(CommandOutput.Hint($"[状态] {msg}")));
         if (knowledgeMigrated > 0)
-            Console.WriteLine($"  [状态] 已把 {knowledgeMigrated} 个知识库文件从 Knowledge/ 迁移到 {knowledgeRoot}（旧文件保留未删）");
+            Console.WriteLine(CommandOutput.Success($"[状态] 已把 {knowledgeMigrated} 个知识库文件从 Knowledge/ 迁移到 {knowledgeRoot}（旧文件保留未删）"));
 
         // 工具登记清单（tools.json / .pids.json / <name>/NOTES.md）同样是用户数据：
         // 可执行文件仍留在 Tool/（资产，跟随安装位置），登记与踩坑记录放状态根下的 tools/。
@@ -691,7 +863,7 @@ public sealed partial class AgentService : IAsyncDisposable
         {
             if (StateRoot.MigrateLegacyFile(Path.Combine(toolsRoot, file),
                     Path.Combine(toolsRegistryRoot, file),
-                    msg => Console.WriteLine($"  [状态] {msg}")))
+                    msg => Console.WriteLine(CommandOutput.Hint($"[状态] {msg}"))))
                 registryMigrated++;
         }
         // 每工具的使用经验 Tool/<name>/NOTES.md 也要跟着搬：不搬的话升级后模型会当它从未存在过，
@@ -704,32 +876,32 @@ public sealed partial class AgentService : IAsyncDisposable
                 if (toolName.StartsWith('.')) continue; // 与启动扫描口径一致：点开头的是私货
                 if (StateRoot.MigrateLegacyFile(Path.Combine(toolDir, ToolRegistryPlugin.NotesFile),
                         Path.Combine(toolsRegistryRoot, toolName, ToolRegistryPlugin.NotesFile),
-                        msg => Console.WriteLine($"  [状态] {msg}")))
+                        msg => Console.WriteLine(CommandOutput.Hint($"[状态] {msg}"))))
                     registryMigrated++;
             }
         }
         catch (Exception ex)
         {
             // 枚举失败（权限/占用）只记一行，不影响启动
-            Console.WriteLine($"  [状态] 扫描工具目录失败，使用经验未迁移：{ex.Message}");
+            Console.WriteLine(CommandOutput.Warning($"[状态] 扫描工具目录失败，使用经验未迁移：{ex.Message}"));
         }
         if (registryMigrated > 0)
-            Console.WriteLine($"  [状态] 已把工具登记数据从 Tool/ 迁移到 {toolsRegistryRoot}（可执行文件仍留在 Tool/，旧文件保留未删）");
+            Console.WriteLine(CommandOutput.Success($"[状态] 已把工具登记数据从 Tool/ 迁移到 {toolsRegistryRoot}（可执行文件仍留在 Tool/，旧文件保留未删）"));
 
         // 一次性迁移：pm.json / components.lock 原来放在 .claude/，现在放我们自己的 .skagent/。
         // 只复制、不删旧文件——.claude/ 是 Claude Code 的地盘，我们不删里面的东西。
-        MigrateLegacyPmFiles(workingRoot, msg => Console.WriteLine($"  [配置] {msg}"));
+        MigrateLegacyPmFiles(workingRoot, msg => Console.WriteLine(CommandOutput.Hint($"[配置] {msg}")));
 
         // -c/--continue：续接最近一次会话（没有历史会话就照常新建，不报错）
         if (continueLatest && string.IsNullOrWhiteSpace(resumeId))
         {
             var latest = SessionStore.FindLatestSessionId(sessionsRoot);
             if (latest is null)
-                Console.WriteLine("  [续聊] --continue 未找到历史会话，已新建会话。");
+                Console.WriteLine(CommandOutput.Hint("[续聊] --continue 未找到历史会话，已新建会话。"));
             else
             {
                 resumeId = latest;
-                Console.WriteLine($"  [续聊] --continue → 最近会话 {latest}");
+                Console.WriteLine(CommandOutput.Hint($"[续聊] --continue → 最近会话 {latest}"));
             }
         }
 
@@ -743,44 +915,66 @@ public sealed partial class AgentService : IAsyncDisposable
             settings.PluginDirs, workingRoot);
         var pluginManifests = PluginManifest.LoadAll(pluginEntries, out var pluginMessages);
         foreach (var message in pluginMessages)
-            Console.WriteLine($"  [插件] {message}");
+            Console.WriteLine(CommandOutput.Detail($"[插件] {message}"));
         foreach (var plugin in pluginManifests)
         {
             var version = string.IsNullOrWhiteSpace(plugin.Version) ? "" : $" v{plugin.Version}";
-            Console.WriteLine($"  [插件] {(plugin.Enabled ? "已加载" : "已禁用")} {plugin.Name}{version}（{plugin.DescribeComponents()}）← {plugin.RootPath}");
+            Console.WriteLine(CommandOutput.Detail($"[插件] {(plugin.Enabled ? "已加载" : "已禁用")} {plugin.Name}{version}（{plugin.DescribeComponents()}）← {plugin.RootPath}"));
         }
         if (pluginManifests.Count > 0)
-            Console.WriteLine($"  [插件] 共 {pluginManifests.Count} 个（启用 {pluginManifests.Count(p => p.Enabled)}），/plugin 查看");
+            Console.WriteLine(CommandOutput.Hint($"[插件] 共 {pluginManifests.Count} 个（启用 {pluginManifests.Count(p => p.Enabled)}），/plugin 查看"));
 
-        // 文件改动日志：Kernel 里的 FileSystemPlugin 要用它留撤销快照，所以先于 Kernel 构建
+        // 文件改动日志：ToolRegistry 里的 FileSystemPlugin 要用它留撤销快照，所以先于 ToolRegistry 构建
         var fileChanges = new FileChangeJournal();
 
-        // 文件审批策略：同样要先于 Kernel 构建（FileSystemPlugin 与 /approve 共用同一实例）
+        // 文件审批策略：同样要先于 ToolRegistry 构建（FileSystemPlugin 与 /approve 共用同一实例）
         FileApprovalPolicy.TryParse(settings.ApprovalMode, out var approvalMode);
         var fileApproval = new FileApprovalPolicy(settings.ApproveFileChanges, approvalMode);
 
         // 读取记账：「先读后写」校验。RequireReadBeforeWrite 关闭时传 null，插件自动跳过全部核对
         var readRegistry = settings.RequireReadBeforeWrite ? new ReadRegistry() : null;
 
-        // 文件读写插件先于 Kernel 创建：/add-dir 需要直接扩展同一个实例的可访问目录。
+        // 本轮叫停信号：用户在确认框里选「先别动 / 沟通讨论」或取消时置位，
+        // 主工具循环在当前工具批之后就地结束整轮（见 TurnStopSignal）。
+        // 必须先于文件插件创建——写文件的确认门同样要能叫停整轮，而不只是回一句「已取消」。
+        var stopSignal = new TurnStopSignal();
+
+        // 文件读写插件先于 ToolRegistry 创建：/add-dir 需要直接扩展同一个实例的可访问目录。
         // 越界路径的会话级授权（PathAccessMode）也在这里生效：ask 时工具内就地询问用户。
         var pathAccessMode = PathAccessPolicy.Parse(settings.PathAccessMode);
         var filePlugin = new FileSystemPlugin(workingRoot, settings.ApproveFileChanges, tempRoot,
-            fileChanges, fileApproval, readRegistry, pathAccessMode);
+            fileChanges, fileApproval, readRegistry, pathAccessMode, stopSignal);
 
-        // Git 访问实例先于 Kernel 创建：模型侧注册只读函数，/commit 命令共用同一实例执行提交
+        // Git 访问实例先于 ToolRegistry 创建：模型侧注册只读函数，/commit 命令共用同一实例执行提交
         var gitPlugin = new GitPlugin(workingRoot);
 
         // 跨轮目标：GoalStore 持有领域状态（事件溯源 + CAS），GoalDriver 负责自动续行准入。
-        // 两者都先于 Kernel 创建——GoalPlugin 与主循环/命令层必须共用同一实例。
+        // 两者都先于 ToolRegistry 创建——GoalPlugin 与主循环/命令层必须共用同一实例。
         var goalStore = new GoalStore(settings.GoalMaxRounds);
         var goalDriver = new GoalDriver(goalStore);
 
-        var (kernel, modelAwareChat, todoPlugin, skillsPlugin, presentPlugin) = await BuildKernelAsync(settings, skillsRoot, toolsRoot, toolsRegistryRoot, mcpRegistryRoot, knowledgeRoot, workingRoot, tempRoot, fileChanges, fileApproval, filePlugin, gitPlugin, pluginManifests, goalStore, goalDriver);
+        // 决策簿：先于 ToolRegistry 创建——ClarifyPlugin 记录、系统提示与压缩摘要渲染都要用同一实例。
+        // 续聊时由 agent.RestoreDecisionsFromLines() 回放 role="decision" 行恢复。
+        var decisions = new DecisionLog();
+        // 意图展示插件同样先于 ToolRegistry 创建：它要读决策簿，主循环要在用户开口时清掉「先别动」。
+        var intentions = new IntentionPlugin(decisions, stopSignal);
+
+        var (tools, chat, todoPlugin, skillsPlugin, presentPlugin) = await BuildToolsAsync(settings, skillsRoot, toolsRoot, toolsRegistryRoot, mcpRegistryRoot, knowledgeRoot, workingRoot, tempRoot, fileChanges, fileApproval, filePlugin, gitPlugin, pluginManifests, goalStore, goalDriver, decisions, intentions, stopSignal, sources);
 
         // 主 Agent 实例（子代理技能清单读取其后于引用）
-        var agent = new AgentService(settings, kernel, scriptRoot, skillsRoot, toolsRoot, toolsRegistryRoot, knowledgeRoot, commandsRoot, agentsRoot, outputStylesRoot, workingRoot, tempRoot, stateRoot, sessionsRoot, settingsLayers, fileChanges, modelAwareChat, fileApproval, filePlugin, gitPlugin, pluginManifests, goalStore, goalDriver, resumeId, forkSession, noSessionPersistence);
+        var agent = new AgentService(settings, tools, scriptRoot, skillsRoot, toolsRoot, toolsRegistryRoot, knowledgeRoot, commandsRoot, agentsRoot, outputStylesRoot, workingRoot, tempRoot, stateRoot, sessionsRoot, settingsLayers, fileChanges, chat, fileApproval, filePlugin, gitPlugin, pluginManifests, goalStore, goalDriver, resumeId, forkSession, noSessionPersistence);
         agent.Todos = todoPlugin;
+        agent.Decisions = decisions;
+        agent.Intentions = intentions;
+        // 意图插件要能在用户选「只读侦察」时置位本轮只读（见 ToolPolicy.TurnReadOnly）。
+        // 策略实例是主 Agent 构造时才建的，晚于插件，所以这里补一次注入。
+        intentions.Policy = agent.ToolPolicy;
+        // 默认不阻塞的计划展示要能看见「用户已经在打字」：与执行中消息共用同一条通道（只 peek 不取）。
+        intentions.PendingUserInput = () => agent.HasPendingUserInput?.Invoke() == true;
+        // 计划确认口径（PlanConfirmMode）：auto = 展示即继续（默认），ask = 每份计划都弹框等回答。
+        intentions.ConfirmEveryPlan = IntentionPlugin.PlanConfirmModeIsAsk(settings.PlanConfirmMode);
+        // 与文件/澄清/意图插件共用同一实例：工具置位，工具循环消费（见 TurnStopSignal）。
+        agent.StopSignal = stopSignal;
         agent.SkillsPlugin = skillsPlugin;
         // 越界目录被工具内授权后立即重建系统提示：【额外可访问目录】分节要跟着变，
         // 否则模型在后续步骤里仍以为那里不可访问。
@@ -789,45 +983,49 @@ public sealed partial class AgentService : IAsyncDisposable
         agent.WireTodoPersistence();
         // 交付声明落盘：present 成功后写 deliverables/presented 事件（模型可见 ⟺ 已记录）
         agent.WirePresentPersistence(presentPlugin);
+        // 决策落盘 + 刷新系统提示：答案一记下就写 role="decision" 行，并让【用户已确认的决策】跟着变。
+        agent.WireDecisionPersistence();
         if (agent.IsSessionResumed)
         {
             agent.RestoreTodosFromLines();
             agent.RestoreGoalFromLines();
-            agent.RebuildSystemPrompt();   // 让系统提示带上恢复出来的【当前任务清单】/【当前目标】
+            agent.RestoreDecisionsFromLines();
+            agent.RebuildSystemPrompt();   // 让系统提示带上恢复出来的【当前任务清单】/【当前目标】/【用户已确认的决策】
         }
         agent.SettingSources = sources;
 
         // 跨会话引用插件：read_session 让模型主动回顾另一个已保存会话。
         // 读取走无副作用入口（SessionStore.ReadSessionLines 不碰当前会话标题），
         // 与用户输入的 @session:<id> 共用同一套渲染。
-        kernel.Plugins.Add(KernelPluginFactory.CreateFromObject(
-            new SessionPlugin(agent.LoadSessionForReference, () => agent.ListSessions())));
+        tools.Plugins.Add(ToolPlugin.FromObject(
+            new SessionPlugin(agent.LoadSessionForReference, () => agent.ListSessions()), ToolJsonOptions));
 
-        // 子代理插件：需要已构建的 Kernel + 主 Agent 的技能/工具清单读取器 + 同一份工具权限策略
+        // 子代理插件：需要已构建的 ToolRegistry + 主 Agent 的技能/工具清单读取器 + 同一份工具权限策略
         // agentProvider 让委派时能取到最新的命名子代理定义（/agents 刷新后立即生效）
-        kernel.Plugins.Add(KernelPluginFactory.CreateFromObject(
-            new SubagentPlugin(kernel, () => agent.SkillsDescription, () => agent.ToolsDescription,
+        tools.Plugins.Add(ToolPlugin.FromObject(
+            new SubagentPlugin(tools, chat, () => agent.SkillsDescription, () => agent.ToolsDescription,
                 agent.ToolPolicy, agent.Hooks, settings.MaxSubagentSteps, settings.MaxParallelSubagents,
                 () => agent.ReloadAgentDefinitions(), settings.MaxContextTokens,
-                settings.SubagentTimeoutSeconds)));
+                settings.SubagentTimeoutSeconds, workingRoot), ToolJsonOptions));
 
         // 工作流插件：JSON DAG 调度，每个节点复用子代理隔离执行；事件（run-start/node-start/
         // node-end/run-end）落会话文件，供审计与续聊复盘。构造参数与子代理保持一致。
         var workflowPlugin = new WorkflowPlugin(
-            kernel, () => agent.SkillsDescription, () => agent.ToolsDescription,
+            tools, chat, () => agent.SkillsDescription, () => agent.ToolsDescription,
             agent.ToolPolicy, agent.Hooks, settings.MaxSubagentSteps, settings.MaxParallelSubagents,
             () => agent.ReloadAgentDefinitions(), settings.MaxContextTokens,
-            settings.SubagentTimeoutSeconds);
+            settings.SubagentTimeoutSeconds, workingRoot);
         agent.WireWorkflowPersistence(workflowPlugin);
-        kernel.Plugins.Add(KernelPluginFactory.CreateFromObject(workflowPlugin));
+        tools.Plugins.Add(ToolPlugin.FromObject(workflowPlugin, ToolJsonOptions));
 
         // MCP 注册表插件：运行时自管理 MCP 服务器（mcp_list/mcp_add/mcp_remove，
         // 持久化 <StateDir>/mcp/mcp.json——不再写运行目录的 Tool/mcp.json，那个会被 dotnet clean 清掉）
         // 回调指向主 Agent 的 ReloadMcpAsync，增删后即时增量连接/断开
-        kernel.Plugins.Add(KernelPluginFactory.CreateFromObject(
-            new McpRegistryPlugin(mcpRegistryRoot, agent.ReloadMcpAsync)));
+        var mcpRegistryPlugin = new McpRegistryPlugin(mcpRegistryRoot, agent.ReloadMcpAsync);
+        agent.McpRegistry = mcpRegistryPlugin;
+        tools.Plugins.Add(ToolPlugin.FromObject(mcpRegistryPlugin, ToolJsonOptions));
 
-        // [sessionStart 钩子] 会话启动（只观察）：配置与 Kernel 就绪后运行一次，输出作为提示打印。
+        // [sessionStart 钩子] 会话启动（只观察）：配置与 ToolRegistry 就绪后运行一次，输出作为提示打印。
         await agent.RunSessionLifecycleHookAsync(ToolHookRunner.SessionStart);
 
         return agent;
@@ -905,22 +1103,30 @@ public sealed partial class AgentService : IAsyncDisposable
         // 事件脊柱的轮次编号接着上次继续：只增不减，避免续聊后新一轮与旧记录撞号。
         _turnCounter = Math.Max(_turnCounter, SessionStore.MaxTurnNumber(loaded));
         // 用量接着算：/cost、/status 与 --max-budget-usd 在续聊后都要基于「本会话已花的钱」。
-        // 放在建历史之前无所谓，但必须在任何模型调用之前（此时 _modelAwareChat 已就绪）。
+        // 放在建历史之前无所谓，但必须在任何模型调用之前（此时 _chat 已就绪）。
         RestoreUsageFromLines(firstLoad);
         // 先恢复清单再建系统提示：【当前任务清单】一节要带上它。
         // 构造阶段 Todos 还没挂上（CreateAsync 里才赋值），那次是空操作，
         // 之后由 CreateAsync 显式再调一次。
         RestoreTodosFromLines();
+        // 决策同理：【用户已确认的决策】一节要用；/rewind 重载历史后也要重新对齐
+        // （回退掉的那段里记录的答案不该继续生效，但当前这条链只做增量恢复，
+        //  与清单口径一致——已有记录不会被清空）。
+        RestoreDecisionsFromLines();
         // 目标同理：回放 goal/change 事件恢复当前目标，【当前目标】一节要用；
         // 恢复后一律 disarmed——跨轮自动续行是进程本地状态，续聊/派生后必须由人 /goal resume。
         RestoreGoalFromLines();
         _history.Clear();
         _history.AddRange(BuildResumedHistory(loaded, BuildSystemMessage()));
+        // 历史整篇换掉了（续聊 / /rewind）：上一次留下的读取去重记录指向的正文已经不在上下文里，
+        // 继续抑制会让模型永远拿不到那些内容。
+        FilePlugin.InvalidateReadCache();
     }
 
     /// <summary>
     /// 把任务清单变更落到会话文件，并让系统提示里的【当前任务清单】跟着变
     /// （否则模型会看到「提示说 A、最近一次 todo_write 结果说 B」）。
+    /// 轮内只登记、轮末统一重建，保住前缀缓存（见 <see cref="RefreshVolatileSystemPrompt"/>）。
     /// </summary>
     private void WireTodoPersistence()
     {
@@ -928,13 +1134,67 @@ public sealed partial class AgentService : IAsyncDisposable
         Todos.OnChanged = items =>
         {
             _sessions.AppendTodo(items);
-            RebuildSystemPrompt();
+            // 常驻清单面板由宿主订阅这个事件刷新（TerminalUi 不直接依赖 TodoPlugin 实例）。
+            Events.Publish(new TodoChangedEvent(items));
+            RefreshVolatileSystemPrompt();
         };
+    }
+
+    /// <summary>
+    /// 把用户已确认的决策落到会话文件（<c>role="decision"</c> 行），并让系统提示里的
+    /// 【用户已确认的决策】跟着变——否则模型会看到「提示说没确认、工具结果说已确认」。
+    /// 落盘失败不影响工具结果（答案已经在决策簿里，本轮照常生效）。
+    /// 与任务清单一样轮内只登记、轮末统一重建（见 <see cref="RefreshVolatileSystemPrompt"/>）。
+    /// </summary>
+    private void WireDecisionPersistence()
+    {
+        Decisions.OnRecorded = decision =>
+        {
+            try
+            {
+                _sessions.AppendDecision(decision.Question, decision.Answer, decision.Supersedes);
+            }
+            catch (Exception ex)
+            {
+                DebugLog.Write(DebugLog.Category.Session, $"决策落盘失败：{ex.Message}");
+            }
+            RefreshVolatileSystemPrompt();
+        };
+        // 已批准的计划同样要落盘 + 进系统提示：压缩后它是「计划已经批过、别再问」的唯一确定性凭据。
+        Decisions.OnPlanRecorded = plan =>
+        {
+            try
+            {
+                _sessions.AppendPlan(plan.Understanding, plan.Plan, plan.Objective, plan.Confirmed);
+            }
+            catch (Exception ex)
+            {
+                DebugLog.Write(DebugLog.Category.Session, $"计划落盘失败：{ex.Message}");
+            }
+            RefreshVolatileSystemPrompt();
+        };
+    }
+
+    /// <summary>从已读入的会话行恢复用户已确认的决策（续聊 / /rewind 用）。没有记录时保持现状。</summary>
+    internal void RestoreDecisionsFromLines()
+    {
+        var restored = DecisionLog.ParseFromLines(_resumedLines);
+        if (restored.Count > 0) Decisions.Load(restored);
+        // 计划同理：续聊后模型要知道「上一轮批的是哪个计划」，否则会从头再确认一遍。
+        if (DecisionLog.ParsePlanFromLines(_resumedLines) is { } plan) Decisions.LoadPlan(plan);
     }
 
     /// <summary>把交付声明落到会话文件（deliverables/presented 事件）。失败不影响工具结果。</summary>
     private void WirePresentPersistence(PresentPlugin present)
     {
+        // 省略 files 时的自动清单：系统本来就知道本轮改了哪些文件，不必让模型把路径逐个抄一遍。
+        // 删除的文件与构建/临时目录不算交付物（与轮末汇总同一口径）；存在性校验交给 Present 自己做。
+        present.AutoFiles = () =>
+            ChangeSet.BuildSince(FileChanges, FileChanges.TurnStartId)
+                .Where(c => !c.Deleted && !ChangeSet.IsIgnoredPath(c.RelPath))
+                .Select(c => new PresentPlugin.Deliverable(c.FullPath, ""))
+                .ToList();
+
         present.OnPresented = files =>
         {
             try
@@ -989,10 +1249,10 @@ public sealed partial class AgentService : IAsyncDisposable
     {
         Goals.LoadFromLines(_resumedLines);
         if (Goals.ReplayError is { } error)
-            Console.WriteLine($"  [目标] 回放会话记录时出错（已回放至出错点）：{error}");
+            Console.WriteLine(CommandOutput.Warning($"[目标] 回放会话记录时出错（已回放至出错点）：{error}"));
         else if (Goals.Current is { } goal)
-            Console.WriteLine($"  [目标] 已恢复：{goal.Objective}（{GoalStore.PhaseLabel(goal.Phase)}，"
-                + $"{goal.RoundsStarted}/{goal.MaxGoalRounds} 轮；自动续行未启用，/goal resume 可继续）");
+            Console.WriteLine(CommandOutput.Hint($"[目标] 已恢复：{goal.Objective}（{GoalStore.PhaseLabel(goal.Phase)}，"
+                + $"{goal.RoundsStarted}/{goal.MaxGoalRounds} 轮；自动续行未启用，/goal resume 可继续）"));
     }
 
     /// <summary>
@@ -1048,9 +1308,9 @@ public sealed partial class AgentService : IAsyncDisposable
         var records = ParseUsageRecords(_resumedLines);
         if (records.Count == 0) return;
 
-        var total = _modelAwareChat.Usage.Restore(records);
+        var total = _chat.Usage.Restore(records);
         if (announce)
-            Console.WriteLine($"  [用量] 已接续 {records.Count} 条用量记录（累计 {TokenUsageFormatter.Format(total)}）");
+            Console.WriteLine(CommandOutput.Hint($"[用量] 已接续 {records.Count} 条用量记录（累计 {TokenUsageFormatter.Format(total)}）"));
     }
 
     /// <summary>
@@ -1138,21 +1398,24 @@ public sealed partial class AgentService : IAsyncDisposable
         _resumedLines = null;
         if (lines.Count == 0)
         {
-            Console.WriteLine("（该会话暂无历史记录）");
+            Console.WriteLine(CommandOutput.Hint("（该会话暂无历史记录）"));
             return;
         }
 
         // 交互终端里复盘也做 Markdown 渲染（表格/颜色），管道/关闭渲染时保持纯文本。
         var renderMarkdown = _settings.RenderMarkdown && !Console.IsOutputRedirected;
         var maxWidth = renderMarkdown ? Math.Max(20, TerminalUi.SafeWindowWidth() - 1) : 0;
+        // 上次进程没把最后一轮收尾（崩溃 / 强杀 / 中断）：历史停在半路，用户需要知道停在哪、
+        // 当时上下文多满——否则只会看到一段没收尾的记录，猜不透上一轮到底做完没有。
+        if (SessionTimeline.DetectUnfinishedTurn(lines) is { } unfinished)
+            Console.WriteLine(CommandOutput.Warning(SessionTimeline.FormatUnfinishedTurn(unfinished)));
         var entries = FormatResumedEntries(lines, ResumedPrintLimit, out var skipped, renderMarkdown, maxWidth);
-        Console.WriteLine($"──── 续聊会话 {SessionId} 的历史记录 ────");
+        Console.WriteLine(CommandOutput.Section($"续聊会话 {SessionId} 的历史记录"));
         if (skipped > 0)
-            Console.WriteLine($"  （较早的 {skipped} 条记录已省略；/search 可检索，/sessions 可看概要）");
+            Console.WriteLine(CommandOutput.Hint($"（较早的 {skipped} 条记录已省略；/search 可检索，/sessions 可看概要）"));
         foreach (var entry in entries) Console.WriteLine(entry);
-        Console.WriteLine($"──────────────────────────────");
-        Console.WriteLine($"（已载入 {_history.Count - 1} 条消息上下文，可直接继续对话）");
-        Console.WriteLine($"（长内容已截断显示，工具结果不展示；/sessions 可看完整概要）");
+        Console.WriteLine(CommandOutput.Detail($"- 已载入 {_history.Count - 1} 条消息上下文，可直接继续对话。"));
+        Console.WriteLine(CommandOutput.Hint("（长内容已截断显示，工具结果不展示；/sessions 可看完整概要）"));
     }
 
     /// <summary>
@@ -1167,6 +1430,10 @@ public sealed partial class AgentService : IAsyncDisposable
         // 复盘历史也走 Markdown 渲染（表格/标题/代码块）并给角色前缀上色；
         // 默认 renderMarkdown=false 保持纯文本逐字不变（E2E 与管道输出依赖）。
         string Style(string text, string code) => renderMarkdown ? $"\x1b[{code}m{text}\x1b[0m" : text;
+        // 多行条目（正文/摘要里带换行）的续行也要缩进到同一条左边界，否则第二行从第 0 列起排、
+        // 把前面的角色前缀顶成孤立的一行。缩进量 = 条目前缀宽度（2 列），与对话流状态槽一致。
+        static string Indent(string text)
+            => text.Contains('\n') ? text.Replace("\n", "\n  ") : text;
         foreach (var line in lines)
         {
             try
@@ -1181,21 +1448,22 @@ public sealed partial class AgentService : IAsyncDisposable
                     {
                         var summary = root.TryGetProperty("summary", out var sv) ? sv.GetString() : "";
                         if (!string.IsNullOrWhiteSpace(summary))
-                            entries.Add($"  {Style("[摘要]", "90")} {Truncate(summary, 200)}");
+                            entries.Add($"  {Style("[摘要]", "90")} {Indent(Truncate(summary, 200))}");
                         break;
                     }
                     case "user":
                     {
                         var c = root.TryGetProperty("content", out var cc) ? cc.GetString() : "";
                         if (!string.IsNullOrWhiteSpace(c))
-                            entries.Add($"  {Style("你>", "36")} {Truncate(c, 200)}");
+                            // 用户输入：亮青 + 加粗（1;96），续聊复盘里也一眼能认出「谁说的」
+                            entries.Add($"  {Style("你>", "1;96")} {Indent(Truncate(c, 200))}");
                         break;
                     }
                     case "notification":
                     {
                         var c = root.TryGetProperty("content", out var cc) ? cc.GetString() : "";
                         if (!string.IsNullOrWhiteSpace(c))
-                            entries.Add($"  {Style("[后台通知]", "33")} {Truncate(c, 200)}");
+                            entries.Add($"  {Style("[后台通知]", "33")} {Indent(Truncate(c, 200))}");
                         break;
                     }
                     case "assistant":
@@ -1206,11 +1474,13 @@ public sealed partial class AgentService : IAsyncDisposable
                         if (!string.IsNullOrWhiteSpace(c))
                         {
                             if (partial)
-                                entries.Add($"  {Style("Agent·", "90")} {Truncate(c, 200)}");
+                                entries.Add($"  {Style("助手·", "90")} {Indent(Truncate(c, 200))}");
                             else if (renderMarkdown)
-                                entries.Add($"  {Style("Agent>", "32")} {MarkdownRenderer.Render(Truncate(c, 4000), ansi: true, maxWidth).TrimEnd('\n', '\r')}");
+                                // 复盘已有「  助手> 」前缀，不能用 gutter（会再缩两列）；
+                                // 改为把渲染结果的续行缩进 2 列，与「  」前缀同一条左边界。
+                                entries.Add($"  {Style("助手>", "32")} {Indent(MarkdownRenderer.Render(Truncate(c, 4000), ansi: true, maxWidth).TrimEnd('\n', '\r'))}");
                             else
-                                entries.Add($"  Agent> {Truncate(c, 200)}");
+                                entries.Add($"  助手> {Indent(Truncate(c, 200))}");
                         }
                         break;
                     }
@@ -1221,10 +1491,23 @@ public sealed partial class AgentService : IAsyncDisposable
                         var args = root.TryGetProperty("arguments", out var av)
                             ? SummarizeToolArguments(av)
                             : "";
+                        // 用 `[调用]` 标签而不是 `⚙`：齿轮是 East-Asian Ambiguous 字符，
+                        // 中文终端按双列渲染会把这行正文右移一列；标签形式也与同块的
+                        // `[摘要]`/`[后台通知]`/`[任务清单]` 一致，统一落在 `  ` 明细槽里。
                         var call = string.IsNullOrEmpty(args)
-                            ? $"    ⚙ 调用 {plugin}.{fn}"
-                            : $"    ⚙ 调用 {plugin}.{fn}({Truncate(args, 120)})";
+                            ? $"  [调用] {plugin}.{fn}"
+                            : $"  [调用] {plugin}.{fn}({Truncate(args, 120)})";
                         entries.Add(Style(call, "90"));
+                        break;
+                    }
+                    case "decision":
+                    {
+                        // 用户拍板的答案：复盘里要能看出「当初定的是什么」，
+                        // 否则续聊后用户只看到一堆工具调用，不知道结论从哪来。
+                        var q = root.TryGetProperty("question", out var qv) ? qv.GetString() : "";
+                        var a = root.TryGetProperty("answer", out var av) ? av.GetString() : "";
+                        if (!string.IsNullOrWhiteSpace(q) && !string.IsNullOrWhiteSpace(a))
+                            entries.Add($"  {Style("[决策]", "36")} {Indent(Truncate($"{q} → {a}", 200))}");
                         break;
                     }
                     case "todo":
@@ -1266,96 +1549,100 @@ public sealed partial class AgentService : IAsyncDisposable
     }
 
     // ------------------------------------------------------------------
-    // Kernel 组装（模型可配置 + 内置工具插件 + MCP 服务器）
+    // ToolRegistry 组装（模型可配置 + 内置工具插件 + MCP 服务器）
     // ------------------------------------------------------------------
-    private static async Task<(Kernel Kernel, ModelAwareChatCompletionService Chat, TodoPlugin Todos, SkillRegistryPlugin Skills, PresentPlugin Present)> BuildKernelAsync(
+    private static async Task<(ToolRegistry Tools, ChatClient Chat, TodoPlugin Todos, SkillRegistryPlugin Skills, PresentPlugin Present)> BuildToolsAsync(
         AgentSettings st, string skillsRoot, string toolsRoot, string toolsRegistryRoot, string mcpRegistryRoot,
         string knowledgeRoot, string projectRoot,
         string tempRoot, FileChangeJournal journal, FileApprovalPolicy approval, FileSystemPlugin filePlugin,
-        GitPlugin gitPlugin, IReadOnlyList<PluginManifest> plugins, GoalStore goals, GoalDriver goalDriver)
+        GitPlugin gitPlugin, IReadOnlyList<PluginManifest> plugins, GoalStore goals, GoalDriver goalDriver,
+        DecisionLog decisions, IntentionPlugin intentions, TurnStopSignal stopSignal,
+        SettingsLayers.SettingSources? settingSources = null)
     {
         // 启用插件的组件路径（技能根 / 命令目录 / 子代理目录 / 钩子 / MCP）合并进内置清单
         var activePlugins = (plugins ?? []).Where(p => p.Enabled).ToList();
         var pluginSkillRoots = activePlugins.SelectMany(p => p.SkillPaths).ToList();
         var pluginMcpEntries = activePlugins.SelectMany(p => p.McpEntries).ToList();
-        var builder = Kernel.CreateBuilder();
+        var tools = new ToolRegistry();
 
-        // OpenAI 兼容端点接入（你的网关，带限流重试）
-        var httpClient = st.TimeoutSeconds > 0
-            ? HttpClients.CreateWithRetry(TimeSpan.FromSeconds(st.TimeoutSeconds))
-            : null;
-        builder.AddOpenAIChatCompletion(
-            modelId: st.Model,
-            apiKey: st.ApiKey,
-            endpoint: new Uri(st.BaseUrl),
-            httpClient: httpClient);
+        // OpenAI 兼容端点接入（你的网关，带限流重试）。
+        // TimeoutSeconds ≤ 0 时沿用 HttpClient 的默认 100 秒。
+        var timeout = st.TimeoutSeconds > 0 ? TimeSpan.FromSeconds(st.TimeoutSeconds) : TimeSpan.FromSeconds(100);
+        // 每次请求单独带模型名：/model 切换只改 CurrentModel，不用按模型另建客户端。
+        var chat = new ChatClient(HttpClients.CreateWithRetry(timeout), new Uri(st.BaseUrl), st.ApiKey, st.Model);
 
-        // 覆盖 IChatCompletionService 注册：SK 忽略 settings.ModelId，必须按当前模型换真实客户端，
-        // 否则 /model 只改显示、请求仍打默认模型（实测 stub 网关可复现）。
-        var modelAwareChat = new ModelAwareChatCompletionService(
-            new Uri(st.BaseUrl), st.ApiKey, st.Model, httpClient);
-        builder.Services.AddSingleton<IChatCompletionService>(modelAwareChat);
-
-        // 技能插件：把 skills/ 与插件技能根下的 SKILL.md 注册为 KernelFunction
-        // 实例回传给 AgentService：/plugin reload 时热更新插件技能根，不用重建 Kernel
+        // 技能插件：把 skills/、项目 .claude/skills 与插件技能根下的技能注册为 ToolFunction
+        // 实例回传给 AgentService：/plugin reload 时热更新插件技能根，不用重建 ToolRegistry
         var skillPlugin = new SkillRegistryPlugin(skillsRoot, projectRoot, pluginSkillRoots);
-        builder.Plugins.AddFromObject(skillPlugin);
+        skillPlugin.SetProjectExtraRoots(ProjectSkillRoots(projectRoot));
+        skillPlugin.SetProjectWritableRoot(ProjectWritableSkillRoot(projectRoot));
+        if (settingSources is { } src && (src & SettingsLayers.SettingSources.User) != 0)
+        {
+            var userSkillsRoot = SettingsLayers.ResolveUserSkillsDir();
+            if (!string.IsNullOrWhiteSpace(userSkillsRoot))
+                skillPlugin.SetUserExtraRoots([userSkillsRoot]);
+        }
+        skillPlugin.Chat = chat;
+        AddPlugin(tools, skillPlugin);
 
-        // 外部工具插件：把 Tool/ 下登记的工具暴露为 KernelFunction（list_tools/read_tool/run_tool/stop_tool/unregister_tool）
+        // 外部工具插件：把 Tool/ 下登记的工具暴露为 ToolFunction（list_tools/read_tool/run_tool/stop_tool/unregister_tool）
         // 可执行文件在 Tool/（资产），登记清单与使用经验在状态目录（用户数据）
-        builder.Plugins.AddFromObject(new ToolRegistryPlugin(toolsRoot, tempRoot, st.MaxCommandOutputChars, toolsRegistryRoot));
+        AddPlugin(tools, new ToolRegistryPlugin(toolsRoot, tempRoot, st.MaxCommandOutputChars, toolsRegistryRoot));
 
         // 知识库插件：Knowledge/ 分类沉淀（list_knowledge/read_knowledge/note_knowledge）
-        builder.Plugins.AddFromObject(new KnowledgePlugin(knowledgeRoot));
+        AddPlugin(tools, new KnowledgePlugin(knowledgeRoot));
 
         // 文件读写插件（默认限定在项目根目录内；/add-dir 可扩展为多目录并集）
         // 带文件改动日志：每次写/改/追加/删除都留一份「改动前」快照，供 /undo 撤销
-        builder.Plugins.AddFromObject(filePlugin);
+        AddPlugin(tools, filePlugin);
+
+        // 图片查看（工具侧多模态）：工具结果通道是纯文本，图片由 AgentService 在批结束后
+        // 追加为一条多模态消息（见 DeliverPendingImages）。复用 filePlugin 的访问边界——
+        // 不传它的话 view_image 就成了绕过目录边界读任意路径的后门。
+        AddPlugin(tools, new ImagePlugin(filePlugin, tempRoot));
 
         // 本地命令执行插件（工作目录为项目根目录，保证 git/dir/构建等命令在项目上下文执行；
         // 临时脚本/中间产物由系统提示引导写入临时目录 TempRoot，退出自动清空）
-        builder.Plugins.AddFromObject(new CommandPlugin(
+        AddPlugin(tools, new CommandPlugin(
             projectRoot, tempRoot, st.MaxCommandOutputChars, CommandGuard.ParseMode(st.CommandGuard)));
 
         // 构建与测试插件（run_build / run_tests / run_lint；自动探测项目类型，完整日志落盘临时目录）
-        builder.Plugins.AddFromObject(new BuildPlugin(projectRoot, tempRoot));
+        AddPlugin(tools, new BuildPlugin(projectRoot, tempRoot));
 
         // Git 只读查询插件（status/diff/log/show；刻意不提供提交/切换等写操作，
         // 提交只能由用户在 /commit 命令里确认后触发）
-        builder.Plugins.AddFromObject(gitPlugin);
+        AddPlugin(tools, gitPlugin);
 
         // 远程访问插件（HTTP 请求 + 网页正文抓取 + 联网搜索；域名策略/超时/缓存来自配置）
-        // 搜索令牌只从环境变量读，避免把密钥写进 appsettings.json 或会话记录。
-        var searchApiKey = string.IsNullOrWhiteSpace(st.WebSearchApiKeyEnv)
-            ? null
-            : Environment.GetEnvironmentVariable(st.WebSearchApiKeyEnv.Trim());
-        builder.Plugins.AddFromObject(new WebPlugin(
-            st.WebTimeoutSeconds, st.WebAllowedDomains, st.WebBlockedDomains,
-            st.WebBlockPrivateAddresses, st.WebCacheMinutes,
-            st.WebSearchEndpoint, searchApiKey));
+        // WebSearchEndpoint 未配置时不暴露 web_search（见 CreateWebPluginTools）。
+        tools.Plugins.Add(CreateWebPluginTools(st));
 
-        // 意图澄清插件：模型对意图不确定/高代价操作前可调用 clarify 向用户确认（复用统一选择器）
-        builder.Plugins.AddFromObject(new ClarifyPlugin());
+        // 意图澄清插件：模型对意图不确定/高代价操作前可调用 clarify 向用户确认（复用统一选择器）。
+        // 决策簿共用同一实例：用户拍板的答案由程序记录，压缩后仍会重新注入（见 DecisionLog）。
+        AddPlugin(tools, new ClarifyPlugin(decisions, stopSignal));
 
         // 意图展示插件：动手前调用 show_intent 把理解/复用/计划打印到终端（静默展示，不等待确认）
-        builder.Plugins.AddFromObject(new IntentionPlugin());
+        // 与决策簿共用：clarify 已拍板执行者时不再弹执行者确认框。
+        AddPlugin(tools, intentions);
 
         // 交付声明插件：任务完成、生成了文件后调用 present 声明交付物
         // （校验路径真实存在 → 打印清单到终端 → 落 deliverables/presented 事件）
-        var presentPlugin = new PresentPlugin(projectRoot);
-        builder.Plugins.AddFromObject(presentPlugin);
+        // 传入 tempRoot：临时目录里的文件活不过下次启动/退出，不能让它们进交付清单
+        // （省略 files 的自动清单早已被 ChangeSet.IsIgnoredPath 滤掉，这里补上显式清单的口径）。
+        var presentPlugin = new PresentPlugin(projectRoot, tempRoot);
+        AddPlugin(tools, presentPlugin);
 
         // 任务清单插件：多步骤任务先列计划，执行中更新状态并渲染到终端（todo_write / todo_read）
         // 实例要回传给 AgentService —— /todos 命令直接读同一份进程内清单（不经模型）
         var todoPlugin = new TodoPlugin();
-        builder.Plugins.AddFromObject(todoPlugin);
+        AddPlugin(tools, todoPlugin);
 
         // 跨轮目标工具：get_goal / create_goal / update_goal。
         // 与主循环、/goal 命令共用同一 GoalStore/GoalDriver；inAutonomousRound 限制自主轮只能 complete/block。
-        builder.Plugins.AddFromObject(new GoalPlugin(goals, st.GoalAutoContinue, () => goalDriver.InRound));
+        AddPlugin(tools, new GoalPlugin(goals, st.GoalAutoContinue, () => goalDriver.InRound));
 
         // MCP 的 resources / prompts（工具之外的两类能力，需显式查询）
-        builder.Plugins.AddFromObject(new McpResourcesPlugin());
+        AddPlugin(tools, new McpResourcesPlugin());
 
         // MCP 服务器：appsettings 静态配置 + mcp.json 持久化合并后一起注册
         // （McpRegistryPlugin 本体在 CreateAsync 中注册——它需要主 Agent 的 ReloadMcpAsync 回调）
@@ -1366,12 +1653,12 @@ public sealed partial class AgentService : IAsyncDisposable
             st.McpServers, McpRegistryPlugin.LoadPersistedServers(mcpRegistryRoot),
             mcpConfigEntries, st.StrictMcpConfig, projectRoot, out var mcpConfigErrors);
         foreach (var mcpError in mcpConfigErrors)
-            Console.WriteLine($"[MCP] {mcpError}");
+            Console.WriteLine(CommandOutput.Warning($"[MCP] {mcpError}"));
         McpRegistryPlugin.SetActiveServers(mcpServers);
         if (mcpServers.Count > 0)
-            await McpPlugin.RegisterMcpServersAsync(builder, mcpServers);
+            await McpPlugin.RegisterMcpServersAsync(tools, mcpServers);
 
-        return (builder.Build(), modelAwareChat, todoPlugin, skillPlugin, presentPlugin);
+        return (tools, chat, todoPlugin, skillPlugin, presentPlugin);
     }
 
     /// <summary>
@@ -1392,34 +1679,171 @@ public sealed partial class AgentService : IAsyncDisposable
     }
 
     /// <summary>
-    /// 解析“当前要操作的目录”（文件/命令工具的访问边界）：
-    /// 1. 配置了非空的 ProjectRoot 绝对/相对路径时，以它为准（相对脚本目录解析）；
-    /// 2. 否则从脚本目录向上自动找解决方案根（*.sln / *.slnx）作为工作根，
-    ///    让 Agent 能访问整个仓库（如 0913/ 及同级的 0914/），而不仅是 SKAgent 项目本身。
+    /// 解析一类资产目录（Skills / Tool / Commands / Agents / OutputStyles），按优先级：
+    /// ① <c>&lt;运行目录&gt;/.skagent/&lt;名字&gt;</c>——新布局随构建/发布拷贝到输出，**跑的就是编出来的那份**；
+    /// ② <c>&lt;脚本目录&gt;/.skagent/&lt;名字&gt;</c>——新布局的源码树副本（csproj 从这儿拷到 ①）；
+    /// ③ <c>&lt;运行目录&gt;/&lt;名字&gt;</c>——旧布局（五个同级文件夹，老安装与老发布照常可用）；
+    /// ④ <c>&lt;脚本目录&gt;/&lt;名字&gt;</c>——旧布局的源码树副本。
+    /// ①② 先于 ③④ 是因为统一目录一旦存在就应该整体生效，不能一半新一半旧。
+    /// 只返回**已存在**的目录；四者都不存在时返回 ③（调用方按需创建，如 <c>/agents new</c>）。
+    /// 纯路径判定，不建目录、不抛异常。
     /// </summary>
-    private static string ResolveWorkingRoot(string scriptRoot, string configuredRoot)
+    internal static string ResolveAssetDir(string runtimeDir, string scriptRoot, string configuredName)
     {
-        // 显式配置优先
-        if (!string.IsNullOrWhiteSpace(configuredRoot) && configuredRoot != ".")
+        var inRuntimeConsolidated = Path.Combine(runtimeDir, AssetDirName, configuredName);
+        if (Directory.Exists(inRuntimeConsolidated)) return inRuntimeConsolidated;
+
+        var inScriptConsolidated = Path.Combine(scriptRoot, AssetDirName, configuredName);
+        if (Directory.Exists(inScriptConsolidated)) return inScriptConsolidated;
+
+        var inRuntime = Path.Combine(runtimeDir, configuredName);
+        if (Directory.Exists(inRuntime)) return inRuntime;
+
+        var inScript = Path.Combine(scriptRoot, configuredName);
+        if (Directory.Exists(inScript)) return inScript;
+
+        return inRuntime;
+    }
+
+    /// <summary>
+    /// 启动期解析当前工作根（与 <see cref="CreateAsync"/> 内部**同一套**规则）。
+    /// 供「必须在建 Agent 之前就知道工作目录」的入口使用，目前是交互模式的单实例锁
+    /// （<see cref="SingleInstance"/>）：按工作目录隔离，不同项目共用一份安装时互不影响。
+    /// 两个入口必须走同一个函数——算法一旦分叉，就会出现「同一个项目能开两个窗口」。
+    /// </summary>
+    internal static string ResolveStartupWorkingRoot()
+        => ResolveWorkingRoot(ResolveScriptRoot(), Directory.GetCurrentDirectory());
+
+    /// <summary>
+    /// 解析“当前要操作的目录”（文件/命令工具的访问边界）—— 对标 Claude Code：**从哪个目录启动就操作哪个目录**。
+    /// 1. 进程当前目录作准，因此一份安装可以被任意项目复用（<c>cd 项目 &amp;&amp; SKAgent.exe</c>）；
+    /// 2. 但 cwd 落在程序自己的脚本树内时视为“没指定”——<c>cd SKAgent &amp;&amp; dotnet run</c> 仍按
+    ///    项目根工作，不会把 SKAgent 自身当成要开发的项目；
+    /// 3. 没有可用 cwd 时向上找**项目根**：`*.slnx` / `*.sln`、`CLAUDE.md` / `AGENTS.md`、
+    ///    `.claude/`、`.skagent/` 任一命中即停（见 <see cref="FindProjectMarker"/>），都不命中才退回脚本目录。
+    ///    这样把本程序装进项目里的任意子目录（如 <c>&lt;项目&gt;/.skagent/bin</c>）启动，也能正确认到项目根，
+    ///    而不是把自己那一层当成工作目录；向上探测**止步于用户主目录**（主目录的 <c>~/.claude</c>
+    ///    是用户级配置，不当项目根，否则等于把整个家目录变成访问边界）。
+    /// 不读取任何配置项：工作目录只由“从哪儿启动”决定，配置改了也不会影响它。
+    /// </summary>
+    internal static string ResolveWorkingRoot(string scriptRoot, string? currentDirectory)
+        => ResolveWorkingRootDetailed(scriptRoot, currentDirectory).Path;
+
+    /// <summary>
+    /// <see cref="ResolveWorkingRoot"/> 的详细版：额外带回命中的项目标记（cwd 直接命中时为 null），
+    /// 供启动日志说明“为什么工作根是这里”。算法只有这一份，简单版是它的薄封装。
+    /// </summary>
+    internal static (string Path, string? Marker) ResolveWorkingRootDetailed(
+        string scriptRoot, string? currentDirectory)
+    {
+        if (!string.IsNullOrWhiteSpace(currentDirectory))
         {
-            var cfgPath = Path.GetFullPath(Path.IsPathRooted(configuredRoot)
-                ? configuredRoot
-                : Path.Combine(scriptRoot, configuredRoot));
-            return cfgPath;
+            try
+            {
+                var cwd = Path.GetFullPath(currentDirectory);
+                if (!IsSameOrInside(cwd, scriptRoot))
+                    return (cwd, null);
+            }
+            catch (Exception ex) when (ex is ArgumentException or NotSupportedException
+                                          or PathTooLongException or IOException
+                                          or UnauthorizedAccessException)
+            {
+                // cwd 不可解析（目录已删除/无权限）：退回下面的探测，不让启动失败
+            }
         }
 
-        // 自动：向上找解决方案根
+        // 自动：从脚本目录往上找最近的**项目根**。
+        // 但**绝不越过用户主目录**：主目录通常有 ~/.claude（Claude Code 的用户级配置），
+        // 若把它当成项目根，装在临时目录或主目录下任意子目录的程序都会把整个家目录变成访问边界。
+        var home = UserHomeDirectory();
         var dir = new DirectoryInfo(scriptRoot);
         while (dir is not null)
         {
-            var hasSln = dir.GetFiles("*.sln").Any() || dir.GetFiles("*.slnx").Any();
-            if (hasSln)
-                return dir.FullName;
+            if (home is not null && IsSameOrInside(home, dir.FullName)) break;
+            // 脚本目录自身的 .skagent/ 是**本程序自己的资产目录**（Skills/Tool/Agents…），
+            // 不是“用户项目根”的标记——否则 SKAgent 源码树会被当成要开发的项目，
+            // cwd 落在脚本树里时工作根就停在自己那一层，文件工具连仓库都出不去。
+            // 只忽略**脚本目录这一层**：更上层（如包住它的解决方案）的 .skagent/ 仍算项目标记。
+            var isScriptRoot = string.Equals(
+                Path.TrimEndingDirectorySeparator(dir.FullName),
+                Path.TrimEndingDirectorySeparator(Path.GetFullPath(scriptRoot)),
+                OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
+            if (FindProjectMarker(dir.FullName, ignoreOwnAssetDir: isScriptRoot) is { } marker)
+                return (dir.FullName, marker);
             dir = dir.Parent;
         }
 
         // 兜底：脚本目录自身
-        return scriptRoot;
+        return (scriptRoot, null);
+    }
+
+    /// <summary>用户主目录（探测失败返回 null）；供项目根探测止步于主目录使用。</summary>
+    private static string? UserHomeDirectory()
+    {
+        var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        if (string.IsNullOrWhiteSpace(home))
+            home = Environment.GetEnvironmentVariable("USERPROFILE")
+                   ?? Environment.GetEnvironmentVariable("HOME");
+        return string.IsNullOrWhiteSpace(home) ? null : home;
+    }
+
+    /// <summary>
+    /// 判定某目录是不是项目根，是则返回命中的标记名（否则 null）。
+    /// 标记集合对齐 Claude Code 的项目识别习惯：
+    /// <c>*.slnx</c> / <c>*.sln</c>（.NET 解决方案）、<c>CLAUDE.md</c> / <c>AGENTS.md</c>（项目约定）、
+    /// <c>.claude/</c>（Claude Code 项目配置，本程序兼容读取）、<c>.skagent/</c>（本程序自己的项目配置与资产目录）。
+    /// 刻意**不认** <c>.git</c>：git 仓库根常常远在项目之上（如整个 wwwroot 是一个仓库），
+    /// 拿它当边界会把访问范围放大到与用户意图无关的目录。
+    /// 纯 IO 探测，任何异常都返回 null，不抛。
+    /// </summary>
+    /// <param name="dir">要判定的目录。</param>
+    /// <param name="ignoreOwnAssetDir">
+    /// 忽略 <c>.skagent/</c> 标记。只用于**脚本目录自身**这一层：那里的 <c>.skagent/</c> 是本程序
+    /// 收纳资产的目录（见 <see cref="ResolveAssetDir"/>），不代表“用户项目根”。
+    /// </param>
+    internal static string? FindProjectMarker(string dir, bool ignoreOwnAssetDir = false)
+    {
+        try
+        {
+            if (!Directory.Exists(dir)) return null;
+            if (Directory.GetFiles(dir, "*.slnx").Length > 0) return "*.slnx";
+            if (Directory.GetFiles(dir, "*.sln").Length > 0) return "*.sln";
+            if (File.Exists(Path.Combine(dir, "CLAUDE.md"))) return "CLAUDE.md";
+            if (File.Exists(Path.Combine(dir, "AGENTS.md"))) return "AGENTS.md";
+            if (Directory.Exists(Path.Combine(dir, ".claude"))) return ".claude/";
+            if (!ignoreOwnAssetDir && Directory.Exists(Path.Combine(dir, ".skagent"))) return ".skagent/";
+            return null;
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException
+                                      or PathTooLongException or IOException
+                                      or UnauthorizedAccessException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// <paramref name="path"/> 是否等于 <paramref name="basePath"/> 或位于其下（纯字符串比较，不访问磁盘）。
+    /// Windows 下大小写不敏感、其它平台敏感；末尾分隔符不影响判定；无法解析的路径返回 false。
+    /// </summary>
+    internal static bool IsSameOrInside(string path, string basePath)
+    {
+        try
+        {
+            var cmp = OperatingSystem.IsWindows()
+                ? StringComparison.OrdinalIgnoreCase
+                : StringComparison.Ordinal;
+            var p = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
+            var b = Path.TrimEndingDirectorySeparator(Path.GetFullPath(basePath));
+            return string.Equals(p, b, cmp)
+                || p.StartsWith(b + Path.DirectorySeparatorChar, cmp);
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException
+                                      or PathTooLongException or IOException
+                                      or UnauthorizedAccessException)
+        {
+            return false;
+        }
     }
 
     // ------------------------------------------------------------------
@@ -1427,7 +1851,7 @@ public sealed partial class AgentService : IAsyncDisposable
     // ------------------------------------------------------------------
     public async Task RefreshToolsDescriptionAsync()
     {
-        if (!_kernel.Plugins.TryGetPlugin("ToolRegistryPlugin", out var plugin))
+        if (!_tools.Plugins.TryGetPlugin("ToolRegistryPlugin", out var plugin))
         {
             ToolsDescription = "（工具插件未加载）";
             return;
@@ -1435,8 +1859,8 @@ public sealed partial class AgentService : IAsyncDisposable
 
         if (plugin.TryGetFunction("list_tools", out var listFn))
         {
-            var result = await _kernel.InvokeAsync(listFn);
-            var text = result.GetValue<string>() ?? "（暂无工具）";
+            var result = await listFn.InvokeAsync() as string;
+            var text = result ?? "（暂无工具）";
             ToolsDescription = $"工具清单：{text}";
         }
         else
@@ -1448,10 +1872,75 @@ public sealed partial class AgentService : IAsyncDisposable
             _history[0] = BuildSystemMessage();
     }
 
+    /// <summary>
+    /// 刷新跨项目索引文本（供系统提示注入）。**只在启动/续聊时算一次**：
+    /// 它映的是「本机别的项目做过什么」，会话期间基本不变，每轮重算只会无谓地搅动提示前缀缓存。
+    /// </summary>
+    public void RefreshProjectIndexDescription()
+    {
+        try
+        {
+            var others = ProjectIndex.ReadOthers(ProjectIndexDir, StateRoot.ProjectKey(WorkingRoot));
+            ProjectIndexDescription = ProjectIndex.FormatOverview(others, ProjectIndexDir);
+        }
+        catch (Exception ex)
+        {
+            ProjectIndexDescription = "";
+            DebugLog.Write(DebugLog.Category.Session, $"[索引] 读取跨项目索引失败：{ex.Message}");
+        }
+    }
+
+    /// <summary>
+    /// 把本项目的坐标卡写进跨项目索引。**由程序在会话收尾时顺手完成**，不额外占用一次模型动作：
+    /// 知识分类来自知识库目录、涉及目录来自 <c>/add-dir</c>、产出指纹来自文件改动日记
+    /// （<see cref="FileChangeEntry.AfterHash"/> 在改动时已经算过，这里不重复读盘）。
+    ///
+    /// 只写坐标不写正文；任何失败只记诊断日志——索引是缓存，写不进去不该影响会话收尾。
+    /// <c>--no-session-persistence</c> 时整段跳过（用户明确要求这次不留痕）。
+    /// </summary>
+    public void RecordProjectIndex()
+    {
+        if (!SessionPersistEnabled) return;
+        try
+        {
+            var key = StateRoot.ProjectKey(WorkingRoot);
+            var update = new ProjectIndex.ProjectRecord
+            {
+                Key = key,
+                Path = WorkingRoot,
+                // 只记真正的标题：SessionTitle 在没有用户消息时回退成会话 ID，
+                // 「20261118-093012」对别的项目没有任何信息量，留着反而挤掉上一次的标题。
+                Title = _sessions.Title ?? "",
+                LastActive = DateTime.Now,
+                KnowledgeTopics = ProjectIndex.CollectKnowledgeTopics(KnowledgeRoot),
+                Directories = FilePlugin.ExtraRoots.ToList(),
+                // 两批来源：文件改动日记（只覆盖经由文件工具的写入）+ 工作目录顶层的新文件。
+                // 后者是脚本直接产出的成品（python-docx 写 .docx、构建脚本写 exe/pdf），
+                // 改动日记里一条都没有——而那正是别的项目最想复用的东西（实测会话 20261126-214748）。
+                Artifacts = ProjectIndex.UnionArtifacts(
+                    ProjectIndex.CollectArtifacts(
+                        FileChanges.ListEntries(FileChangeJournal.MaxEntries),
+                        workingRoot: WorkingRoot, tempDir: _settings.TempDir),
+                    ProjectIndex.CollectFreshFiles(
+                        WorkingRoot, _sessionStartedAt, tempDir: _settings.TempDir)),
+            };
+            var existing = ProjectIndex.Load(ProjectIndex.FilePath(ProjectIndexDir, key));
+            // 旧版本会把临时脚本目录里的脚手架也登记进去（实测一个项目 45 条产出里 44 条是
+            // `.agent-tmp\*.py`）。合并不是只并新值——旧值里同样要剔掉临时目录，
+            // 否则脏数据会一直粘在索引里，并且挤掉真正的交付物（FormatOverview 每项目只显示 3 条）。
+            ProjectIndex.PurgeTempScopedArtifacts(existing, WorkingRoot, _settings.TempDir);
+            ProjectIndex.Save(ProjectIndexDir, ProjectIndex.Merge(existing, update));
+        }
+        catch (Exception ex)
+        {
+            DebugLog.Write(DebugLog.Category.Session, $"[索引] 写入跨项目索引失败：{ex.Message}");
+        }
+    }
+
     /// <summary>刷新知识库分类清单（供系统提示注入，异步）。</summary>
     public async Task RefreshKnowledgeDescriptionAsync()
     {
-        if (!_kernel.Plugins.TryGetPlugin("KnowledgePlugin", out var plugin))
+        if (!_tools.Plugins.TryGetPlugin("KnowledgePlugin", out var plugin))
         {
             KnowledgeDescription = "（知识库插件未加载）";
             return;
@@ -1459,8 +1948,8 @@ public sealed partial class AgentService : IAsyncDisposable
 
         if (plugin.TryGetFunction("list_knowledge", out var listFn))
         {
-            var result = await _kernel.InvokeAsync(listFn);
-            var text = result.GetValue<string>() ?? "";
+            var result = await listFn.InvokeAsync() as string;
+            var text = result ?? "";
             // 列表 JSON 里带每类首条摘要，渲染成「分类（N 条）：摘要」——
             // 只给分类名时模型判断不了该不该读，等于没给。
             KnowledgeDescription = KnowledgePlugin.FormatKnowledgeOverview(text);
@@ -1479,7 +1968,7 @@ public sealed partial class AgentService : IAsyncDisposable
     // ------------------------------------------------------------------
 
     /// <summary>
-    /// 重新同步 Kernel 中已注册的 MCP 插件：以「appsettings 静态 + mcp.json（状态目录）持久化」的合并结果为准，
+    /// 重新同步 ToolRegistry 中已注册的 MCP 插件：以「appsettings 静态 + mcp.json（状态目录）持久化」的合并结果为准，
     /// 对新增服务器做增量连接，对已移除/同名覆盖的服务器先断开再连接。
     /// </summary>
     private async Task ReloadMcpAsync(CancellationToken ct = default)
@@ -1492,15 +1981,15 @@ public sealed partial class AgentService : IAsyncDisposable
             McpRegistryPlugin.LoadPersistedServers(McpRegistryRoot),
             mcpConfigEntries, _settings.StrictMcpConfig, WorkingRoot, out var configErrors);
         foreach (var configError in configErrors)
-            Console.WriteLine($"[MCP] {configError}");
+            Console.WriteLine(CommandOutput.Warning($"[MCP] {configError}"));
 
         // 先移除已不再存在的插件（或被覆盖的同名插件，下面会重新添加）
         var names = new HashSet<string>(merged.Select(s => s.Name), StringComparer.OrdinalIgnoreCase);
         foreach (var pluginName in _mcpPluginNames.ToList())
         {
-            if (!names.Contains(pluginName) && _kernel.Plugins.TryGetPlugin(pluginName, out var p))
+            if (!names.Contains(pluginName) && _tools.Plugins.TryGetPlugin(pluginName, out var p))
             {
-                _kernel.Plugins.Remove(p);
+                _tools.Plugins.Remove(p);
                 _mcpPluginNames.Remove(pluginName);
             }
             if (!names.Contains(pluginName))
@@ -1512,23 +2001,25 @@ public sealed partial class AgentService : IAsyncDisposable
         {
             try
             {
-                if (await McpPlugin.RegisterMcpServerAsync(_kernel, cfg))
+                if (await McpPlugin.RegisterMcpServerAsync(_tools, cfg))
                     _mcpPluginNames.Add(cfg.Name);
             }
             catch (Exception ex)
             {
-                Console.WriteLine($"[MCP] 连接服务器 [{cfg.Name}] 失败: {ex.Message}");
+                // 与启动注册、/mcp 增删共用同一个失败描述（见 McpPlugin.DescribeConnectFailure：
+                // 子进程 stderr 在 SDK 里按 UTF-8 有损解码，直接打 ex.Message 会甩出 U+FFFD 乱码）
+                Console.WriteLine(CommandOutput.Failure($"[MCP] {McpPlugin.DescribeConnectFailure(cfg, ex)}"));
             }
         }
 
         McpRegistryPlugin.SetActiveServers(merged);
         DebugLog.Write(DebugLog.Category.Mcp,
             $"重连完成 服务器={merged.Count}（{string.Join("、", merged.Select(s => s.Name))}）");
-        Console.WriteLine($"[MCP] 已同步 {merged.Count} 台 MCP 服务器。");
+        Console.WriteLine(CommandOutput.Success($"[MCP] 已同步 {merged.Count} 台 MCP 服务器。"));
     }
 
     // ------------------------------------------------------------------
-    // 外部工具：启动时扫描 + 交互登记（不进 KernelFunction，交互在宿主进程）
+    // 外部工具：启动时扫描 + 交互登记（不进 ToolFunction，交互在宿主进程）
     // ------------------------------------------------------------------
     /// <summary>启动时扫描 Tool/ 下未登记的新工具目录并提示/交互登记。返回登记结果文本。</summary>
     public async Task<string> ScanNewToolsAsync()
@@ -1571,13 +2062,9 @@ public sealed partial class AgentService : IAsyncDisposable
                 "只返回 JSON，不要解释、不要 markdown 代码块。");
             prompt.AddUserMessage($"工具目录: Tool/{dirName}\n\n【探测上下文】\n{probeContext}");
 
-            var settings = new OpenAIPromptExecutionSettings
-            {
-                Temperature = 0,
-                MaxTokens = 600,
-                FunctionChoiceBehavior = FunctionChoiceBehavior.None(), // 纯文本提炼，不调用工具
-            };
-            var result = await _chat.GetChatMessageContentAsync(prompt, executionSettings: settings, kernel: _kernel, cancellationToken: ct);
+            // 纯文本提炼：不带主工具表（见 ChatRequestOptions.TextOnly）。
+            var settings = ChatRequestOptions.TextOnly(maxTokens: 600, temperature: 0);
+            var result = await _chat.CompleteAsync(prompt, settings, ct);
             var text = result.Content?.Trim();
             if (string.IsNullOrWhiteSpace(text)) return null;
 
@@ -1605,8 +2092,10 @@ public sealed partial class AgentService : IAsyncDisposable
 
     public async Task RefreshSkillsDescriptionAsync()
     {
+        // 清单按「此刻盘上的技能」重建，指纹跟着更新——下一轮的变更检测从这里接着比。
+        _skillsSignature = SkillSignature();
         // 通过插件查找工具函数（Plugins 集合中按插件名查找）
-        if (!_kernel.Plugins.TryGetPlugin("SkillRegistryPlugin", out var plugin))
+        if (!_tools.Plugins.TryGetPlugin("SkillRegistryPlugin", out var plugin))
         {
             SkillsDescription = "（技能插件未加载）";
             return;
@@ -1615,8 +2104,8 @@ public sealed partial class AgentService : IAsyncDisposable
         // 调用 list_skills 函数获取技能清单
         if (plugin.TryGetFunction("list_skills", out var listFn))
         {
-            var result = await _kernel.InvokeAsync(listFn);
-            var text = result.GetValue<string>() ?? "（暂无技能）";
+            var result = await listFn.InvokeAsync() as string;
+            var text = result ?? "（暂无技能）";
             SkillsDescription = $"技能清单：{text}";
         }
         else
@@ -1627,6 +2116,14 @@ public sealed partial class AgentService : IAsyncDisposable
         if (_history.Count > 0)
             _history[0] = BuildSystemMessage();
     }
+
+    /// <summary>
+    /// 会改技能目录的工具（create_skill / edit_skill / delete_skill / generate_skill_from_project）。
+    /// 调用成功后要立刻刷新技能清单（<see cref="RefreshSkillsDescriptionAsync"/>）：
+    /// 模型刚改完的技能下一步就该在 list_skills 与系统提示里看得见。
+    /// </summary>
+    internal static bool IsSkillMutationTool(string? functionName)
+        => ToolFailure.ToolName(functionName) is "create_skill" or "edit_skill" or "delete_skill" or "generate_skill_from_project";
 
     // ------------------------------------------------------------------
     // 系统提示构建
@@ -1639,6 +2136,105 @@ public sealed partial class AgentService : IAsyncDisposable
 
     /// <summary>项目约定向上回溯的层数（从 WorkingRoot 起算）。</summary>
     private const int ProjectConventionsMaxAncestors = 2;
+
+    /// <summary>
+    /// 项目约定向下扫描的层数。真实项目常把通用约定放在根 CLAUDE.md、再指向各子系统的
+    /// 详细规范（如 <c>Admin/CLAUDE.md</c>、<c>UI/CLAUDE.md</c>）；只向上回溯会把这些全部漏掉。
+    /// </summary>
+    private const int ProjectConventionsMaxDescendantDepth = 2;
+
+    /// <summary>
+    /// 项目内的 Claude Code 技能目录（<c>&lt;WorkingRoot&gt;/.claude/skills</c>）。
+    /// 常见布局是 <c>&lt;分类&gt;/&lt;技能名&gt;.md</c> 的扁平文件，与项目技能、插件技能的
+    /// <c>&lt;name&gt;/SKILL.md</c> 不同；<see cref="SkillRegistryPlugin"/> 两种布局都识别。
+    ///
+    /// **目录不存在时也照样登记这个坐标**，不能返回空数组。旧实现是
+    /// <c>Directory.Exists(root) ? [root] : []</c>，只在启动与 <c>/plugin reload</c> 时采样一次——
+    /// 实测会话 20261120-144004 从空目录起步，15:23 把 24 个技能文档复制进来，
+    /// 之后 <c>list_skills</c> / <c>read_skill</c> 整个会话都看不见它们，系统提示里的技能清单
+    /// 也停在启动那一刻，用户不得不连说三次「看项目的 .claude」。
+    /// 技能根是**坐标**不是快照：登记路径、枚举时现查存在性（<see cref="SkillRegistryPlugin"/>
+    /// 的列举/查找本身就带 <c>Directory.Exists</c> / <c>File.Exists</c> 检查），
+    /// 项目中途长出技能目录也能立刻用上。
+    /// </summary>
+    private static string[] ProjectSkillRoots(string projectRoot)
+    {
+        if (string.IsNullOrWhiteSpace(projectRoot))
+            return [];
+        return [Path.Combine(projectRoot, SettingsLayers.CompatDirName, "skills")];
+    }
+
+    /// <summary>
+    /// 当前项目**可写**的技能根（<c>&lt;WorkingRoot&gt;/.skagent/Skills</c>）：
+    /// <c>create_skill</c> / <c>edit_skill</c> / <c>delete_skill</c> 落在这里，
+    /// 让 Agent 能维护「当前项目」的技能而不是改写安装目录里的资产。
+    /// 与只读的 <c>.claude/skills</c> 分开：Claude Code 的目录保持只读，不越权改它。
+    /// </summary>
+    internal static string ProjectWritableSkillRoot(string projectRoot)
+        => string.IsNullOrWhiteSpace(projectRoot)
+            ? ""
+            : Path.Combine(projectRoot, SettingsLayers.ConfigDirName, "Skills");
+
+    /// <summary>技能清单指纹要扫的根：项目只读技能根（<c>.claude/skills</c>）+ 项目可写技能根（<c>.skagent/Skills</c>）；不存在的调用方会跳过。</summary>
+    internal static IEnumerable<string> ProjectSignatureRoots(string projectRoot)
+    {
+        foreach (var root in ProjectSkillRoots(projectRoot))
+            yield return root;
+        var writable = ProjectWritableSkillRoot(projectRoot);
+        if (writable.Length > 0) yield return writable;
+    }
+
+    /// <summary>
+    /// 上一次构建技能清单时项目技能目录的指纹（目录/文件数 + 最近修改时间）。
+    /// 为空表示还没算过，首次对话时会补算一次。
+    /// </summary>
+    private string? _skillsSignature;
+
+    /// <summary>
+    /// 项目技能目录的指纹：用来判断「技能清单要不要重建」。
+    ///
+    /// 只扫一层元数据（不读文件内容）：项目 <c>.claude/skills</c> 常是
+    /// <c>&lt;分类&gt;/&lt;技能名&gt;.md</c> 的扁平布局，一次 <c>EnumerateFiles</c> 的代价远低于
+    /// 每轮重建系统提示、把整段前缀缓存打掉。目录不存在时返回空串（表示「现在一个技能也没有」）。
+    /// 读盘失败按空处理——技能清单是辅助信息，不能因为它影响整轮对话。
+    /// </summary>
+    private string SkillSignature() => SkillSignatureOf(WorkingRoot);
+
+    /// <summary>按项目根算技能清单指纹（纯 IO 读取元数据，供实例方法与 E2E 共用）。</summary>
+    internal static string SkillSignatureOf(string projectRoot)
+    {
+        try
+        {
+            var sb = new StringBuilder();
+            foreach (var root in ProjectSignatureRoots(projectRoot))
+            {
+                if (!Directory.Exists(root)) continue;
+                var files = Directory.EnumerateFiles(root, "*.md", SearchOption.AllDirectories)
+                    .OrderBy(f => f, StringComparer.Ordinal);
+                var count = 0;
+                long latestTicks = 0;
+                foreach (var file in files)
+                {
+                    count++;
+                    try
+                    {
+                        var ticks = File.GetLastWriteTimeUtc(file).Ticks;
+                        if (ticks > latestTicks) latestTicks = ticks;
+                    }
+                    catch
+                    {
+                        // 单个文件读不到元数据不影响整体签名
+                    }
+                }
+                sb.Append(root).Append('|').Append(count).Append('|').Append(latestTicks).Append(';');
+            }
+            return sb.ToString();
+        }
+        catch
+        {
+            return "";
+        }
+    }
 
     private string? _projectMemoryCache;
     private string _projectMemoryStamp = "";
@@ -1690,7 +2286,7 @@ public sealed partial class AgentService : IAsyncDisposable
         var hit = CustomCommandStore.ExpandInvocation(_customCommands, input);
         if (hit is not { } m) return null;
 
-        Console.WriteLine($"  [自定义命令] /{m.Command.Name} → 已展开为提示词（{m.Prompt.Length} 字符，来源 {Path.GetFileName(m.Command.SourcePath)}）");
+        Console.WriteLine(CommandOutput.Hint($"[自定义命令] /{m.Command.Name} → 已展开为提示词（{m.Prompt.Length} 字符，来源 {Path.GetFileName(m.Command.SourcePath)}）"));
         return m.Prompt;
     }
 
@@ -1742,9 +2338,52 @@ public sealed partial class AgentService : IAsyncDisposable
     // 工具钩子（appsettings.Hooks 基线 + hooks.json 增量）
     // ------------------------------------------------------------------
 
-    /// <summary>配置基线在前、插件钩子次之、持久化增量在后（顺序影响 pre 钩子的执行先后）。</summary>
+    /// <summary>
+    /// 项目 Claude Code 设置文件里的钩子：<c>&lt;WorkingRoot&gt;/.claude/settings.json</c>。
+    ///
+    /// 不少项目把 <c>hooks.PreToolUse/PostToolUse</c> 直接写在 settings.json，而不是插件目录下的
+    /// <c>hooks/hooks.json</c>；只认后者会让这些钩子（如 <c>pre-edit.ps1</c> / <c>pre-write.ps1</c>）
+    /// 完全静默失效——项目以为「改文件前会先备份」，实际一次都没跑过。
+    ///
+    /// 解析直接复用 <see cref="PluginManifest.ParseHooksJson"/>：它同时支持 Claude 风格
+    /// （<c>{ hooks: { PreToolUse: [{ matcher, hooks: [{ type, command, timeout }] }] } }</c>）
+    /// 与本程序的扁平风格，并把 Bash/Edit/Write 等工具名映射成实际函数名。
+    /// 文件缺失返回空；读失败或格式坏只记诊断日志，绝不影响启动。
+    /// </summary>
+    private IReadOnlyList<ToolHookConfig> ClaudeSettingsHooks()
+    {
+        var path = Path.Combine(WorkingRoot, ".claude", "settings.json");
+        if (!File.Exists(path))
+            return [];
+
+        var hooks = new List<ToolHookConfig>();
+        var messages = new List<string>();
+        try
+        {
+            var text = FileSystemPlugin.DecodeWithEncoding(File.ReadAllBytes(path)).Text;
+            PluginManifest.ParseHooksJson(text, path, hooks, messages);
+        }
+        catch (Exception ex)
+        {
+            messages.Add($"{path}: 读取失败（{ex.Message}）");
+        }
+
+        foreach (var message in messages)
+            DebugLog.Write(DebugLog.Category.Hook, message);
+
+        if (hooks.Count > 0)
+            Console.WriteLine(CommandOutput.Hint($"[钩子] 已从 .claude/settings.json 加载 {hooks.Count} 个"));
+
+        return hooks;
+    }
+
+    /// <summary>
+    /// 配置基线 → 项目 .claude/settings.json → 插件钩子 → 持久化增量
+    /// （顺序影响 pre 钩子的执行先后）。
+    /// </summary>
     private IEnumerable<ToolHookConfig> MergedHooks()
         => (_settings.Hooks ?? [])
+            .Concat(ClaudeSettingsHooks())
             .Concat(ActivePlugins.SelectMany(p => p.Hooks))
             .Concat(HookRules.Select(r => r.ToConfig()));
 
@@ -1769,10 +2408,17 @@ public sealed partial class AgentService : IAsyncDisposable
             PluginStore.Load(PluginsPath), _settings.PluginDirs, WorkingRoot);
         var manifests = PluginManifest.LoadAll(entries, out var messages);
         foreach (var message in messages)
-            Console.WriteLine($"  [插件] {message}");
+            Console.WriteLine(CommandOutput.Detail($"[插件] {message}"));
         PluginManifests = manifests;
 
         SkillsPlugin?.SetExtraRoots(ActivePlugins.SelectMany(p => p.SkillPaths));
+        SkillsPlugin?.SetProjectExtraRoots(ProjectSkillRoots(WorkingRoot));
+        SkillsPlugin?.SetProjectWritableRoot(ProjectWritableSkillRoot(WorkingRoot));
+        if ((SettingSources & SettingsLayers.SettingSources.User) != 0)
+        {
+            var userSkillsRoot = SettingsLayers.ResolveUserSkillsDir();
+            SkillsPlugin?.SetUserExtraRoots(string.IsNullOrWhiteSpace(userSkillsRoot) ? [] : [userSkillsRoot]);
+        }
         ReloadCustomCommands();
         ReloadAgentDefinitions();
         ReloadHooks();
@@ -1780,7 +2426,7 @@ public sealed partial class AgentService : IAsyncDisposable
         await RefreshSkillsDescriptionAsync();
         await ReloadMcpAsync(ct);
 
-        Console.WriteLine($"  [插件] 已重新加载 {manifests.Count} 个插件（启用 {ActivePlugins.Count()}）。");
+        Console.WriteLine(CommandOutput.Success($"[插件] 已重新加载 {manifests.Count} 个插件（启用 {ActivePlugins.Count()}）。"));
     }
 
     // ------------------------------------------------------------------
@@ -1790,6 +2436,8 @@ public sealed partial class AgentService : IAsyncDisposable
     {
         _history.Clear();
         _history.Add(BuildSystemMessage());
+        // /reset 之后上文清空，读取去重缓存同样要作废（否则模型重读只会收到「内容未变」）。
+        FilePlugin.InvalidateReadCache();
     }
 
     // ------------------------------------------------------------------
@@ -1919,7 +2567,7 @@ public sealed partial class AgentService : IAsyncDisposable
     /// <summary>
     /// 从 jsonl 原始行重建 ChatHistory（供 /resume 续聊）。
     /// 只还原纯文本消息（system / user / assistant）与 meta 摘要；
-    /// 工具调用/结果不重建为 SK 工具角色消息（跨轮重放工具链会导致网关 400 配对错误），
+    /// 工具调用/结果不重建为工具角色消息（跨轮重放工具链会导致网关 400 配对错误），
     /// 而是聚合为一条「【历史工具调用】」的 assistant 文本，让模型知道之前做过什么，但不会试图回放。
     /// 每条记录带参数摘要与失败标记，否则模型只看到「调过 write_file」，不知道改的是哪个文件。
     /// </summary>
@@ -1943,8 +2591,34 @@ public sealed partial class AgentService : IAsyncDisposable
             toolLog.Clear();
         }
 
+        // 只保留最后一条 meta：每条 meta 都是**累积快照**（增量摘要把上一版全部合并进来，
+        // 文件/构建/任务等块也由程序继承重写），所以最后一条已经包含之前所有摘要的信息。
+        // 旧的「每条 meta 还原成一条系统消息」会让 6 次压缩的会话在续聊时灌进 6 份互相
+        // 重叠的摘要（同一批「已完成」条目重复 6 遍），而 ExtractPreviousSummary 取到的是
+        // **第一条**（最旧）那份——后续压缩反而丢掉了最近的进展。
+        var lastMetaIndex = -1;
+        for (var i = 0; i < lines.Count; i++)
+        {
+            if (!lines[i].Contains("\"meta\"", StringComparison.Ordinal)) continue;
+            try
+            {
+                using var probe = JsonDocument.Parse(lines[i]);
+                if (probe.RootElement.TryGetProperty("role", out var pr)
+                    && pr.GetString() == "meta")
+                {
+                    lastMetaIndex = i;
+                }
+            }
+            catch
+            {
+                // 坏行交给主循环的容错分支处理，这里只负责定位最后一条 meta。
+            }
+        }
+
+        var lineIndex = -1;
         foreach (var line in lines)
         {
+            lineIndex++;
             try
             {
                 using var doc = JsonDocument.Parse(line);
@@ -1960,6 +2634,8 @@ public sealed partial class AgentService : IAsyncDisposable
                         break;
 
                     case "meta":
+                        // 只还原最后一条（见上方 lastMetaIndex 的说明）：更早的都是被取代的旧快照。
+                        if (lineIndex != lastMetaIndex) break;
                         var summary = root.TryGetProperty("summary", out var sv) ? sv.GetString() : "";
                         if (!string.IsNullOrWhiteSpace(summary))
                             // 必须与 CompactHistoryAsync 写入内存的格式一致（同一个标记 + 换行分隔），
@@ -2069,11 +2745,11 @@ public sealed partial class AgentService : IAsyncDisposable
         [用户在做什么；跨多个任务时逐条列出]
 
         ## 【约束与偏好】
-        - [用户明确提出的限制、偏好、格式要求；没有写 (无)]
+        - [只填用户本人说过的话（[用户] 行）；没有写 (无)]
 
         ## 【进度】
         ### 已完成
-        - [x] [做完了什么：写了哪些文件、读到什么关键内容、跑了什么命令、得出什么结论]
+        - [v] [最近的写在最前（时间倒序）；每条一行，写清文件/命令/结论；最多 15 条，更早的合并成「早期工作：…」]
 
         ### 进行中
         - [ ] [当前正在做的事；没有写 (无)]
@@ -2088,56 +2764,87 @@ public sealed partial class AgentService : IAsyncDisposable
         - [必须保留的事实：文件路径、接口字段、数据结构、具体参数/命令、踩坑结论，能保留原文就保留原文]
         """;
 
+    /// <summary>
+    /// 摘要里禁止把程序注入的提醒当成用户要求。
+    /// RenderMessage 已把系统注入的伪用户消息标成 [系统备注]（见 AgentService.Context.cs），
+    /// 但只改标签还不够——模型仍可能在【约束与偏好】里复述它的内容。实测会话 20261106-223346：
+    /// ReconBudget 的「一处文件都没改…」被写成「- 用户明确催促：不要再整篇读文件侦察…」，
+    /// StepBudget 的「工具步数预算已用」被写成「- 工具步数预算紧张（已用 48/60）」，下一轮模型就按
+    /// 这些「用户要求」行事，把程序提醒当成了用户指令。
+    /// </summary>
+    private const string SummaryInjectionRule =
+        "特别注意：[系统备注] 开头的是程序自动注入的运行期提醒（步数预算、侦察提醒、验证提醒等），" +
+        "**不是用户说的话**，绝不能把它们的措辞写成【约束与偏好】里的「用户要求/用户催促」；" +
+        "需要保留这类信息时只记客观事实（如「尚未运行构建验证」），不要写成用户的要求。";
+
     /// <summary>首次压缩用的摘要指令。</summary>
     private const string SummaryInstruction =
         "你是会话压缩器。请把 <conversation> 里的历史对话压缩为一份**结构化摘要**，供另一个模型接着干活。\n" +
         "严格遵守下面的格式（缺项写 (无)，不要增删小节）：\n\n" + SummaryFormat + "\n\n" +
-        "要求：不要丢失重要事实；进行中的任务必须写清停在哪里、还剩什么；只输出摘要本身，不要解释，" +
-        "也不要继续对话或回答对话里的问题。";
+        "要求：不要丢失重要事实；进行中的任务必须写清停在哪里、还剩什么；" +
+        "「已完成」每条都要落到可核对的事实（改了哪个文件、跑了什么命令、得出什么结论），" +
+        "不要写「查看了相关文件」这类无法验证的空话；" +
+        "同一件事只写一条，不要把同类事实拆成多条重复条目；" +
+        SummaryInjectionRule + "\n" +
+        "只输出摘要本身，不要解释，也不要继续对话或回答对话里的问题。";
 
     /// <summary>已有摘要时用的增量更新指令：保留旧信息、只合并新进展（不是重写）。</summary>
     private const string SummaryUpdateInstruction =
         "你是会话压缩器。下面是【已有摘要】和之后产生的【新对话】，请把它们**合并更新**为一份结构化摘要。\n" +
-        "规则：保留已有摘要里的全部信息；把新进展并入；已完成的事项从「进行中」移到「已完成」；" +
-        "更新「下一步」；已被推翻的决定删掉；文件路径、字段名、错误信息等原样保留。\n" +
+        "规则：\n" +
+        "1. 保留已有摘要里的全部事实；但「已完成」必须**合并去重**——同一件事只留一条，" +
+        "换了一种说法的重复条目挑最具体的一条留下，不要把同一件事列两遍。" +
+        "（只增不减指的是事实不能丢，不是条目不能合并。）\n" +
+        "2. 新对话里真正做完的事，从「进行中」移到「已完成」，并写清产物（文件、命令、结论）。\n" +
+        "3. 必须相对【已有摘要】产生实质变化：不新增事实、只换措辞不算更新。\n" +
+        "4. 若新对话确实没有推进，就原样保留对应的「进行中」「下一步」条目，" +
+        "不要改写成同义句，也不要凭空补充猜测性的进展。\n" +
+        "5. 更新「下一步」；已被推翻的决定删掉；文件路径、字段名、错误信息等原样保留。\n" +
+        "6. **用户已经回答过的问题，答案就是结论**：新对话里出现 clarify / ask_questions 的回答时，" +
+        "必须把对应问题从「尚未确认 / 待定 / 下一步去问用户」改写成已确定的结论（写清用户选了什么），" +
+        "并同步修正「进行中」与「下一步」；旧摘要里那句「还没确认…下一步询问用户」必须删掉。" +
+        "绝不能因为旧摘要写过「尚未确认」就继续保留它——那会让后来的会话按被用户否掉的方案继续做。\n" +
+        "7. " + SummaryInjectionRule + "\n" +
         "严格遵守下面的格式（缺项写 (无)，不要增删小节）：\n\n" + SummaryFormat + "\n\n" +
         "只输出合并后的摘要本身，不要解释，也不要继续对话或回答对话里的问题。";
 
+    /// <summary>
+    /// 退出兜底清理的句柄（构造时注册，正常退出时撤销）。见 <see cref="TempDirCleanup"/>。
+    /// </summary>
+    private readonly IDisposable? _tempCleanupOnExit;
+
     /// <summary>清空临时脚本目录（退出时调用）：删除其中所有文件与子目录，目录本身保留。</summary>
-    public void CleanTempDir()
-    {
-        try
-        {
-            if (string.IsNullOrWhiteSpace(TempRoot) || !Directory.Exists(TempRoot))
-                return;
-            foreach (var f in Directory.GetFiles(TempRoot))
-            {
-                try { File.Delete(f); } catch { }
-            }
-            foreach (var d in Directory.GetDirectories(TempRoot))
-            {
-                try { Directory.Delete(d, recursive: true); } catch { }
-            }
-        }
-        catch { /* 清理失败不阻断退出 */ }
-    }
+    public void CleanTempDir() => TempDirCleanup.Clean(TempRoot);
 
     public async ValueTask DisposeAsync()
     {
         // [sessionEnd 钩子] 会话结束（只观察）：先跑钩子再清理，给用户留一次收尾机会。
         await RunSessionLifecycleHookAsync(ToolHookRunner.SessionEnd);
 
+        // 跨项目索引：会话收尾时顺手登记「本项目做过什么」，让下一个项目能看见。
+        // 放在钩子之后（钩子可能有用户配置的收尾动作，不该被写索引挤掉），且不抛异常。
+        RecordProjectIndex();
+
         // 先停后台命令（对标 Claude Code 会话结束清理后台任务），再清临时目录
         var stopped = CommandPlugin.StopAllBackground();
         if (stopped > 0)
-            Console.WriteLine($"  [后台命令] 会话结束，已停止 {stopped} 个后台进程");
+            Console.WriteLine(CommandOutput.Hint($"[后台命令] 会话结束，已停止 {stopped} 个后台进程"));
         // 收尾结算（teardown）已经落盘，之后退订生命周期：进程要退出了，不需要再唤醒输入循环
-        BackgroundCommandRegistry.Shared.Lifecycle -= OnJobLifecycle;
+        if (_jobLifecycleSubscribed)
+        {
+            BackgroundCommandRegistry.Shared.Lifecycle -= OnJobLifecycle;
+            _jobLifecycleSubscribed = false;
+        }
         // 释放 MCP 客户端连接（stdio 服务器进程随之退出）
         try { await McpPlugin.DisposeAllAsync(); } catch { /* 退出阶段忽略 */ }
+        // 释放模型客户端自带的 HttpClient（含连接池）；ChatClient 自身不实现 IAsyncDisposable
+        try { _chat.Dispose(); } catch { /* 退出阶段忽略 */ }
         // 结束事件流：通知频道订阅者（异步宿主）自然收尾，之后的发布被忽略
         Events.Complete();
         CleanTempDir();
+        // 已经正常清过一遍，撤掉退出兜底：进程随后退出时不再重复扫一遍目录，
+        // 也避免句柄在 ProcessExit 时指向一个已经删空的目录。
+        _tempCleanupOnExit?.Dispose();
         GC.SuppressFinalize(this);
     }
 
@@ -2162,11 +2869,11 @@ public sealed partial class AgentService : IAsyncDisposable
                 new Dictionary<string, string> { ["AGENT_SESSION_ID"] = SessionId },
                 CancellationToken.None);
             if (!string.IsNullOrWhiteSpace(note))
-                Console.WriteLine($"~ 钩子 {evt}: {note}");
+                Console.WriteLine(CommandOutput.Hint($"钩子 {evt}: {note}"));
         }
         catch (Exception ex)
         {
-            Console.WriteLine($"! 钩子 {evt} 执行异常：{ex.Message}");
+            Console.WriteLine(CommandOutput.Warning($"钩子 {evt} 执行异常：{ex.Message}"));
         }
     }
 
@@ -2255,6 +2962,7 @@ public sealed partial class AgentService : IAsyncDisposable
         private readonly Stopwatch _sw;
         private readonly Func<string?>? _detailProvider;
         private readonly bool _color;
+        private readonly object _gate = new();
         private Timer? _timer;
         private int _width;
         private int _frame;
@@ -2284,20 +2992,41 @@ public sealed partial class AgentService : IAsyncDisposable
 
         private void Draw()
         {
+            // 与 Finish 互斥：Timer.Dispose() 不会等待正在执行的回调，若不互斥，
+            // 收尾清行之后仍可能有一帧 \r 写出，把最终结果行覆盖掉。
+            lock (_gate)
+            {
+                if (_finished) return;
+                DrawLocked();
+            }
+        }
+
+        private void DrawLocked()
+        {
             try
             {
+                // 窗口可能被拖动改宽；按当前宽度刷新预算，不能用启动时的快照算
+                try
+                {
+                    var w = Console.WindowWidth - 1;
+                    if (w >= 24) _width = w;
+                }
+                catch { /* 非交互终端取不到宽度，沿用上次 */ }
+
                 var frame = SpinnerFrames[_frame++ % SpinnerFrames.Length];
                 var line = $"{_prefix}{TerminalStyle.Accent(frame, _color)} {TerminalStyle.Muted(FormatElapsed(_sw.Elapsed), _color)}";
 
                 // 追加最新一行输出（截到窗口剩余宽度），让用户看到任务跑到哪一步。
                 // 宽度计算必须跳过 ANSI 序列，否则带颜色的前缀会把预算算小一半。
-                var detail = SafeDetail();
-                if (!string.IsNullOrWhiteSpace(detail))
-                {
-                    var budget = _width - ScrollbackBuffer.WidthOf(line) - 3;
-                    if (budget >= 12)
-                        line += "  " + ScrollbackBuffer.TruncateToWidth(detail!, budget);
-                }
+                // 保留尾部而不是头部：构建输出最有信息量的是当前状态（Building 42%），
+                // 头截只会留下每次都一样的开头。
+                var budget = _width - ScrollbackBuffer.WidthOf(line) - 3;
+                if (budget >= 12 && SafeDetail(budget) is { Length: > 0 } detail)
+                    line += "  " + detail;
+
+                // 兜底硬截：明细的宽度口径可能和终端不一致（Ambiguous / 替换符按双列渲染），
+                // 一行超出窗口宽度就会自动折行——\r 只回第一个视觉行，溢出部分永久卡在滚动区。
+                line = ClampToWindow(line, _width);
 
                 // 原地刷新行：\r 回到行首；比上一帧短时补空格，避免旧内容残留在右侧
                 var width = ScrollbackBuffer.WidthOf(line);
@@ -2310,9 +3039,33 @@ public sealed partial class AgentService : IAsyncDisposable
             catch { /* 控制台不可用时忽略 */ }
         }
 
-        private string? SafeDetail()
+        /// <summary>
+        /// 把要写进 <c>\r</c> 刷新行的文本硬截到窗口宽度以内。
+        ///
+        /// <para>预算内拼装还不够：<see cref="TextWidth"/> 把 East Asian Ambiguous 按 1 列算，
+        /// 而终端可能按 2 列渲染（换行符、替换符、制表线），只要有一处口径差，整行就超过窗口宽度
+        /// 自动折行；<c>\r</c> 只回到第一个视觉行的行首，溢出部分永远留在滚动区。
+        /// 这里按同一份宽度再截一次，保证「实际写出的行」不可能折行。</para>
+        /// </summary>
+        internal static string ClampToWindow(string line, int width)
         {
-            try { return _detailProvider?.Invoke(); }
+            if (width <= 0 || ScrollbackBuffer.WidthOf(line) <= width) return line;
+            var kept = ScrollbackBuffer.TruncateToWidth(line, width);
+            // 截断可能把颜色序列的收尾丢在窗口外：补一个 reset，避免把颜色带到下一行。
+            return kept.Contains('\x1b') ? kept + TerminalStyle.Reset : kept;
+        }
+
+        private string? SafeDetail(int budget)
+        {
+            try
+            {
+                // 自定义明细（E2E / 其它调用方）可能是任意文本：自己过滤宽度不可信的字符；
+                // 默认路径走 CommandProgress.DetailFor——它已经过滤过，尾部截断也在那做。
+                var raw = _detailProvider?.Invoke();
+                if (string.IsNullOrWhiteSpace(raw)) return null;
+                var safe = TextWidth.SafeForDisplay(raw);
+                return ScrollbackBuffer.TailToWidth(safe, budget);
+            }
             catch { return null; }
         }
 
@@ -2323,18 +3076,21 @@ public sealed partial class AgentService : IAsyncDisposable
         /// </summary>
         public void Finish(string finalLine, bool appendElapsed = true)
         {
-            if (_finished) return;
-            _finished = true;
-            _timer?.Dispose();
-            _timer = null;
-            try
+            lock (_gate)
             {
-                // 按实际画过的最大宽度清行（超过窗口宽度反而会换行）
-                var blank = Math.Min(Math.Max(_maxDrawnWidth, 1), _width);
-                Console.Out.Write("\r" + new string(' ', blank) + "\r");
+                if (_finished) return;
+                _finished = true;
+                _timer?.Dispose();
+                _timer = null;
+                try
+                {
+                    // 按实际画过的最大宽度清行（超过窗口宽度反而会换行）
+                    var blank = Math.Min(Math.Max(_maxDrawnWidth, 1), _width);
+                    Console.Out.Write("\r" + new string(' ', blank) + "\r");
+                }
+                catch { }
+                _maxDrawnWidth = 0;
             }
-            catch { }
-            _maxDrawnWidth = 0;
             if (string.IsNullOrEmpty(finalLine)) return;
             var suffix = appendElapsed
                 ? " · " + TerminalStyle.Muted(FormatElapsed(_sw.Elapsed), _color)

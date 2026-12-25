@@ -1,0 +1,8 @@
+data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"syn-model","choices":[{"index":0,"delta":{"role":"assistant","content":"写到一半"},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"syn-model","choices":[{"index":0,"delta":{},"finish_reason":"length"}]}
+
+data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"syn-model","choices":[],"usage":{"prompt_tokens":10,"completion_tokens":4096,"total_tokens":4106}}
+
+data: [DONE]
+

@@ -17,8 +17,8 @@ public sealed record CommitInfo(string Hash, string Author, string Date, string 
 /// <summary><c>git diff --numstat</c> 解出的单个文件改动；<see cref="Binary"/> 为真时增删行数不可用（记 0）。</summary>
 public sealed record DiffFile(string Path, int Insertions, int Deletions, bool Binary = false)
 {
-    /// <summary>展示用的一行，如 <c>src/a.cs（+12 −3）</c>；二进制文件只写路径。</summary>
-    public string Summary => Binary ? $"{Path}（二进制）" : $"{Path}（+{Insertions} −{Deletions}）";
+    /// <summary>展示用的一行，如 <c>src/a.cs（+12 -3）</c>；二进制文件只写路径。</summary>
+    public string Summary => Binary ? $"{Path}（二进制）" : $"{Path}（+{Insertions} -{Deletions}）";
 }
 
 /// <summary>
@@ -164,7 +164,10 @@ public static class PullRequestPlanner
 
             var add = parts[0].Trim();
             var del = parts[1].Trim();
-            var path = string.Join('\t', parts[2..]).Trim();
+            // 重命名形如 `old => new`；两侧在 core.quotepath=true 时各自带引号与八进制转义，
+            // 所以拆开分别还原（一起还原会把中间的 `" => "` 也吃掉）。
+            var rawPath = string.Join('\t', parts[2..]).Trim();
+            var path = UnquoteRenamePath(rawPath);
             if (path.Length == 0)
                 continue;
 
@@ -178,6 +181,27 @@ public static class PullRequestPlanner
             result.Add(new DiffFile(path, a, d));
         }
         return result;
+    }
+
+    /// <summary>
+    /// 还原 numstat 的路径列：普通路径直接 <see cref="CommitPlanner.UnquotePath"/>；
+    /// 重命名/复制是 <c>"old" =&gt; "new"</c>（也可能只有一侧带引号），两侧分别还原后拼回同一行。
+    /// </summary>
+    public static string UnquoteRenamePath(string? raw)
+    {
+        var t = (raw ?? "").Trim();
+        if (t.Length == 0)
+            return t;
+
+        var arrow = t.IndexOf(" => ", StringComparison.Ordinal);
+        if (arrow < 0)
+            return CommitPlanner.UnquotePath(t);
+
+        // 只有被引号包住的那一侧才是 git 的转义串；裸侧（如 `dir/x` → `dir/y` 的公共前缀简写）
+        // 原样保留，不动它。
+        var oldText = t[..arrow].Trim();
+        var newText = t[(arrow + 4)..].Trim();
+        return $"{CommitPlanner.UnquotePath(oldText)} => {CommitPlanner.UnquotePath(newText)}";
     }
 
     /// <summary>改动汇总（文件数 / 总新增 / 总删除）。</summary>
@@ -278,7 +302,7 @@ public static class PullRequestPlanner
         var sb = new StringBuilder();
         sb.AppendLine("## 摘要");
         sb.AppendLine($"- 分支 `{branch}` 相对 `{baseBranch}` 领先 {commits.Count} 个提交");
-        sb.AppendLine($"- 改动 {count} 个文件（+{ins} −{del}）");
+        sb.AppendLine($"- 改动 {count} 个文件（+{ins} -{del}）");
         sb.AppendLine();
 
         sb.AppendLine("## 改动");
@@ -364,27 +388,28 @@ public static class PullRequestPlanner
         var (count, ins, del) = Summarize(files);
 
         var sb = new StringBuilder();
-        sb.AppendLine($"  将创建 PR：{branch} → {baseBranch}（远程 {remote}）");
-        sb.AppendLine($"  领先 {commits.Count} 个提交，改动 {count} 个文件（+{ins} −{del}）");
+        // 缩进树：标题 `* `、小节 `* `、键值/条目 `  - `、正文续行再缩进两列。
+        sb.AppendLine(CommandOutput.Head($"将创建 PR：{branch} → {baseBranch}（远程 {remote}）"));
+        sb.AppendLine(CommandOutput.Detail($"- 领先 {commits.Count} 个提交，改动 {count} 个文件（+{ins} -{del}）"));
 
-        sb.AppendLine("  提交：");
+        sb.AppendLine(CommandOutput.Head("提交："));
         foreach (var c in commits.Take(MaxPreviewCommits))
-            sb.AppendLine($"    {c.Hash} {c.Subject}");
+            sb.AppendLine(CommandOutput.Detail($"- {c.Hash} {c.Subject}"));
         if (commits.Count > MaxPreviewCommits)
-            sb.AppendLine($"    …（另有 {commits.Count - MaxPreviewCommits} 个提交）");
+            sb.AppendLine(CommandOutput.Detail($"- …（另有 {commits.Count - MaxPreviewCommits} 个提交）"));
 
-        sb.AppendLine($"  标题：{title}");
-        sb.AppendLine("  正文：");
+        sb.AppendLine(CommandOutput.Detail($"- 标题：{title}"));
+        sb.AppendLine(CommandOutput.Head("正文："));
         var lines = (body ?? "").Replace("\r\n", "\n").Split('\n');
         foreach (var line in lines.Take(MaxPreviewBodyLines))
-            sb.AppendLine($"    {line}");
+            sb.AppendLine(CommandOutput.Detail($"  {line}"));
         if (lines.Length > MaxPreviewBodyLines)
-            sb.AppendLine($"    …（正文共 {lines.Length} 行）");
+            sb.AppendLine(CommandOutput.Detail($"- …（正文共 {lines.Length} 行）"));
 
-        sb.AppendLine($"  推送：git push -u {remote} {branch}");
+        sb.AppendLine(CommandOutput.Detail($"- 推送：git push -u {remote} {branch}"));
         sb.AppendLine(ghAvailable
-            ? $"  建 PR：gh pr create --base {baseBranch} --head {branch} --title \"…\" --body-file <临时文件>"
-            : "  建 PR：未检测到 gh CLI；推送完成后请到托管平台手动创建 PR。");
+            ? CommandOutput.Detail($"- 建 PR：gh pr create --base {baseBranch} --head {branch} --title \"…\" --body-file <临时文件>")
+            : CommandOutput.Warning("建 PR：未检测到 gh CLI；推送完成后请到托管平台手动创建 PR。"));
         return sb.ToString();
     }
 

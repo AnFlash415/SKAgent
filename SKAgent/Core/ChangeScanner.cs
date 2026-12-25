@@ -55,7 +55,7 @@ public sealed record ReviewReport(
 ///   - **跳过构建产物/依赖/临时目录**（见 <see cref="ChangeSet.IsIgnoredPath"/>）；
 ///   - **规则是启发式**，会漏报也会误报：报告里明说「不能替代人工评审」，高危只提示不自动改。
 /// </summary>
-public static class ChangeScanner
+public static partial class ChangeScanner
 {
     /// <summary>单条证据的最大展示长度（避免把整行巨长代码打印出来）。</summary>
     private const int SnippetMaxChars = 160;
@@ -135,23 +135,23 @@ public static class ChangeScanner
         ArgumentNullException.ThrowIfNull(report);
 
         var sb = new StringBuilder();
-        sb.AppendLine($"  变更评审：扫了 {report.FilesScanned} 个文件 / {report.AddedLines} 行新增"
-                      + (report.FilesSkipped > 0 ? $"（跳过 {report.FilesSkipped} 个：内容不可用或在忽略目录）" : ""));
+        sb.AppendLine(CommandOutput.Head($"变更评审：扫了 {report.FilesScanned} 个文件 / {report.AddedLines} 行新增"
+                      + (report.FilesSkipped > 0 ? $"（跳过 {report.FilesSkipped} 个：内容不可用或在忽略目录）" : "")));
 
         if (report.Findings.Count == 0)
         {
-            sb.AppendLine("  结论：未发现明显问题（规则只覆盖常见模式，不能替代人工评审）。");
+            sb.AppendLine(CommandOutput.Success("结论：未发现明显问题（规则只覆盖常见模式，不能替代人工评审）。"));
             return sb.ToString();
         }
 
         foreach (var group in report.Findings.GroupBy(f => f.Severity).OrderBy(g => g.Key))
         {
             var list = group.ToList();
-            sb.AppendLine($"  ── {list[0].SeverityLabel} {list.Count} ──");
+            sb.AppendLine(CommandOutput.Section($"{list[0].SeverityLabel} {list.Count}"));
             foreach (var f in list)
             {
-                sb.AppendLine($"    [{f.RuleId}] {f.RelPath}:{f.Line}  {f.Message}");
-                sb.AppendLine($"        + {f.Snippet}");
+                sb.AppendLine(CommandOutput.Detail($"- [{f.RuleId}] {f.RelPath}:{f.Line}  {f.Message}"));
+                sb.AppendLine(CommandOutput.Detail($"    + {f.Snippet}"));
             }
         }
 
@@ -160,8 +160,8 @@ public static class ChangeScanner
         if (report.Medium > 0) summary.Add($"{report.Medium} 处中危");
         if (report.Low > 0) summary.Add($"{report.Low} 处低危");
         sb.AppendLine(report.Passed
-            ? $"  结论：{string.Join("、", summary)}；无高危项，可继续交付（中低危建议按需处理）。"
-            : $"  结论：{string.Join("、", summary)}；存在高危项，建议修复后再交付。");
+            ? CommandOutput.Success($"结论：{string.Join("、", summary)}；无高危项，可继续交付（中低危建议按需处理）。")
+            : CommandOutput.Failure($"结论：{string.Join("、", summary)}；存在高危项，建议修复后再交付。"));
         return sb.ToString();
     }
 
@@ -227,19 +227,21 @@ public static class ChangeScanner
     // ------------------------------------------------------------------
 
     /// <summary>敏感名字 = 字面量。</summary>
-    private static readonly Regex RxSecretAssign = new(
+    [GeneratedRegex(
         @"\b(?<key>password|passwd|pwd|secret|token|api[_-]?key|apikey|access[_-]?key|private[_-]?key|client[_-]?secret)\b\s*(?::=|[:=])\s*[""'](?<val>[^""'\r\n]{6,})[""']",
-        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+        RegexOptions.IgnoreCase)]
+    private static partial Regex RxSecretAssign { get; }
 
     /// <summary>已知真实密钥前缀。</summary>
-    private static readonly Regex RxSecretPrefix = new(
-        @"\b(?:sk-[A-Za-z0-9_\-]{16,}|ghp_[A-Za-z0-9]{20,}|gho_[A-Za-z0-9]{20,}|xox[baprs]-[A-Za-z0-9\-]{10,}|AKIA[0-9A-Z]{16}|nvapi-[A-Za-z0-9_\-]{20,})\b",
-        RegexOptions.Compiled);
+    [GeneratedRegex(
+        @"\b(?:sk-[A-Za-z0-9_\-]{16,}|ghp_[A-Za-z0-9]{20,}|gho_[A-Za-z0-9]{20,}|xox[baprs]-[A-Za-z0-9\-]{10,}|AKIA[0-9A-Z]{16}|nvapi-[A-Za-z0-9_\-]{20,})\b")]
+    private static partial Regex RxSecretPrefix { get; }
 
     /// <summary>占位值：示例/模板/环境变量引用，不算泄露。</summary>
-    private static readonly Regex RxPlaceholder = new(
+    [GeneratedRegex(
         @"^(?:\*+|x+|\?+|\.{3,}|<.*>|\$\{.*\}|%.*%|\{\{.*\}\}|your[_-].*|change[_-]?me|example.*|placeholder.*|dummy.*|sample.*|test.*|none|null|todo.*)$",
-        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+        RegexOptions.IgnoreCase)]
+    private static partial Regex RxPlaceholder { get; }
 
     private static string? MatchHardcodedSecret(string line)
     {
@@ -261,9 +263,10 @@ public static class ChangeScanner
     /// SQL 语句被拼接：C# 的 `"… SELECT …" +`、C# 插值 `$"… SELECT …{`、JS 模板字符串 `` `… SELECT …${ ``。
     /// 正则本身已经要求「拼接/插值」迹象，未拼接的纯 SQL 字面量不会命中。
     /// </summary>
-    private static readonly Regex RxSqlConcat = new(
+    [GeneratedRegex(
         @"""[^""\r\n]{0,200}?\b(?:SELECT|INSERT\s+INTO|UPDATE|DELETE\s+FROM)\b[^""\r\n]{0,200}?""\s*\+|\$""[^""\r\n]{0,200}?\b(?:SELECT|INSERT\s+INTO|UPDATE|DELETE\s+FROM)\b[^""\r\n]{0,200}?\{|`[^`\r\n]{0,200}?\b(?:SELECT|INSERT\s+INTO|UPDATE|DELETE\s+FROM)\b[^`\r\n]{0,200}?\$\{",
-        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+        RegexOptions.IgnoreCase)]
+    private static partial Regex RxSqlConcat { get; }
 
     private static string? MatchSqlConcat(string line)
         => RxSqlConcat.IsMatch(line)
@@ -271,28 +274,30 @@ public static class ChangeScanner
             : null;
 
     /// <summary>命令执行 API（只在这些 API 出现时才判断拼接）。</summary>
-    private static readonly Regex RxShellApi = new(
+    [GeneratedRegex(
         @"\b(?:exec|execSync|spawn|spawnSync|Process\.Start|ProcessStartInfo|ShellExecute|system|popen)\b",
-        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+        RegexOptions.IgnoreCase)]
+    private static partial Regex RxShellApi { get; }
 
     /// <summary>拼接/插值迹象。</summary>
-    private static readonly Regex RxConcat = new(
-        @"\$\{|\+|\bFormat\s*\(",
-        RegexOptions.Compiled);
+    [GeneratedRegex(
+        @"\$\{|\+|\bFormat\s*\(")]
+    private static partial Regex RxConcat { get; }
 
     /// <summary>来自外部输入的名字（允许后缀，如 userInput / requestBody）。</summary>
-    private static readonly Regex RxExternalInput = new(
+    [GeneratedRegex(
         @"\b(?:req|request|input|args|params?|query|user|username|body|cmd|command|fileName|filename|path)\w*\b",
-        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+        RegexOptions.IgnoreCase)]
+    private static partial Regex RxExternalInput { get; }
 
     private static string? MatchCommandInjection(string line)
         => RxShellApi.IsMatch(line) && RxConcat.IsMatch(line) && RxExternalInput.IsMatch(line)
             ? "命令/进程参数由外部输入拼接而成（命令注入风险）；请改用参数列表（ArgumentList）并校验输入"
             : null;
 
-    private static readonly Regex RxDangerousApi = new(
-        @"(?:\beval\s*\(|\bInvoke-Expression\b|\bnew\s+Function\s*\(|\bAssembly\.Load(?:From)?\s*\(|\bBinaryFormatter\b|\b(?:JavaScriptSerializer|LosFormatter|ObjectStateFormatter)\b)",
-        RegexOptions.Compiled);
+    [GeneratedRegex(
+        @"(?:\beval\s*\(|\bInvoke-Expression\b|\bnew\s+Function\s*\(|\bAssembly\.Load(?:From)?\s*\(|\bBinaryFormatter\b|\b(?:JavaScriptSerializer|LosFormatter|ObjectStateFormatter)\b)")]
+    private static partial Regex RxDangerousApi { get; }
 
     private static string? MatchDangerousApi(string line)
     {
@@ -302,27 +307,27 @@ public static class ChangeScanner
             : null;
     }
 
-    private static readonly Regex RxTlsBypass = new(
-        @"ServerCertificateCustomValidationCallback\s*=\s*[^;]*=>\s*true|ServerCertificateValidationCallback\s*\+=\s*[^;]*(?:=>\s*true|return\s+true)|ServicePointManager\.(?:ServerCertificateValidationCallback|CheckCertificateRevocationList)\s*=|rejectUnauthorized\s*:\s*false|\bverify\s*=\s*(?:false|False)\b|CURLOPT_SSL_VERIFYPEER",
-        RegexOptions.Compiled);
+    [GeneratedRegex(
+        @"ServerCertificateCustomValidationCallback\s*=\s*[^;]*=>\s*true|ServerCertificateValidationCallback\s*\+=\s*[^;]*(?:=>\s*true|return\s+true)|ServicePointManager\.(?:ServerCertificateValidationCallback|CheckCertificateRevocationList)\s*=|rejectUnauthorized\s*:\s*false|\bverify\s*=\s*(?:false|False)\b|CURLOPT_SSL_VERIFYPEER")]
+    private static partial Regex RxTlsBypass { get; }
 
     private static string? MatchTlsBypass(string line)
         => RxTlsBypass.IsMatch(line)
             ? "关闭/绕过了 TLS 证书校验（可被中间人攻击）；生产环境必须保留校验"
             : null;
 
-    private static readonly Regex RxEmptyCatch = new(
-        @"catch\s*(?:\([^)]*\))?\s*\{\s*(?://[^\r\n]*)?\s*\}",
-        RegexOptions.Compiled);
+    [GeneratedRegex(
+        @"catch\s*(?:\([^)]*\))?\s*\{\s*(?://[^\r\n]*)?\s*\}")]
+    private static partial Regex RxEmptyCatch { get; }
 
     private static string? MatchSwallowedCatch(string line)
         => RxEmptyCatch.IsMatch(line)
             ? "空 catch 吞掉了异常（出错会被静默隐藏）；至少记录日志或说明为何可忽略"
             : null;
 
-    private static readonly Regex RxWeakCrypto = new(
-        @"(?i:\b(?:MD5|SHA1)\b)|\b(?:DES|TripleDES|RC2|RC4)\b",
-        RegexOptions.Compiled);
+    [GeneratedRegex(
+        @"(?i:\b(?:MD5|SHA1)\b)|\b(?:DES|TripleDES|RC2|RC4)\b")]
+    private static partial Regex RxWeakCrypto { get; }
 
     private static string? MatchWeakCrypto(string line)
     {
@@ -332,27 +337,28 @@ public static class ChangeScanner
             : null;
     }
 
-    private static readonly Regex RxSensitiveLog = new(
+    [GeneratedRegex(
         @"(?:\bConsole\.Write(?:Line)?|\bDebug\.WriteLine|\blog(?:ger)?\.(?:Trace|Debug|Info|Warn|Error|Critical)|\bprint)\s*\([^;\r\n]{0,200}?\b(?:password|passwd|pwd|token|secret|api[_-]?key|access[_-]?key)\b",
-        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+        RegexOptions.IgnoreCase)]
+    private static partial Regex RxSensitiveLog { get; }
 
     private static string? MatchSensitiveLog(string line)
         => RxSensitiveLog.IsMatch(line)
             ? "日志/控制台直接输出了敏感值（口令、令牌、密钥）；请脱敏或只记录标识"
             : null;
 
-    private static readonly Regex RxDebugTrace = new(
-        @"\bconsole\.log\s*\(|\bdebugger\s*;|\balert\s*\(",
-        RegexOptions.Compiled);
+    [GeneratedRegex(
+        @"\bconsole\.log\s*\(|\bdebugger\s*;|\balert\s*\(")]
+    private static partial Regex RxDebugTrace { get; }
 
     private static string? MatchDebugTrace(string line)
         => RxDebugTrace.IsMatch(line)
             ? "调试输出/断点残留；提交前请删除或改为正式日志"
             : null;
 
-    private static readonly Regex RxTodo = new(
-        @"\b(?:TODO|FIXME|HACK)\b",
-        RegexOptions.Compiled);
+    [GeneratedRegex(
+        @"\b(?:TODO|FIXME|HACK)\b")]
+    private static partial Regex RxTodo { get; }
 
     private static string? MatchTodoMarker(string line)
     {

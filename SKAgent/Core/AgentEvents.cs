@@ -118,6 +118,15 @@ public sealed record NoticeEvent(AgentNoticeLevel Level, string Text) : AgentEve
 }
 
 /// <summary>
+/// 任务清单发生变化（<c>todo_write</c> 整表覆盖，或 <c>/todos clear</c>）。Items 是**完整**快照，
+/// 空列表表示已清空。宿主据此刷新底部常驻清单面板；核心自身不订阅，也不进对话历史。
+/// </summary>
+public sealed record TodoChangedEvent(IReadOnlyList<Plugins.TodoPlugin.TodoItem> Items) : AgentEvent
+{
+    public override string Kind => "todo/changed";
+}
+
+/// <summary>
 /// 进程内实时事件总线（同步分发，保证顺序）。
 ///
 /// 契约：
@@ -143,7 +152,12 @@ public sealed class AgentEventHub : IDisposable
 
     private readonly object _gate = new();
     private readonly List<Slot> _slots = new();
-    private bool _completed;
+
+    /// <summary>
+    /// 发布时读取的快照（写时复制）：订阅增删时才重建，<see cref="Publish"/> 每调一次不再 ToArray。
+    /// </summary>
+    private Slot[] _snapshot = [];
+    private volatile bool _completed;
 
     /// <summary>当前订阅者数量（同步 + 频道）。</summary>
     public int SubscriberCount
@@ -152,10 +166,7 @@ public sealed class AgentEventHub : IDisposable
     }
 
     /// <summary>是否已结束（<see cref="Complete"/> 之后不再接收事件）。</summary>
-    public bool IsCompleted
-    {
-        get { lock (_gate) return _completed; }
-    }
+    public bool IsCompleted => _completed;
 
     /// <summary>最近一次订阅者异常（诊断用；正常为 null）。订阅者异常不会传播给发布方。</summary>
     public string? LastSubscriberError { get; private set; }
@@ -195,14 +206,11 @@ public sealed class AgentEventHub : IDisposable
     public void Publish(AgentEvent evt)
     {
         ArgumentNullException.ThrowIfNull(evt);
-        Slot[] snapshot;
-        lock (_gate)
+        if (_completed) return;
+        var snapshot = Volatile.Read(ref _snapshot);
+        for (var i = 0; i < snapshot.Length; i++)
         {
-            if (_completed) return;
-            snapshot = _slots.ToArray();
-        }
-        foreach (var slot in snapshot)
-        {
+            var slot = snapshot[i];
             try { slot.Handler(evt); }
             catch (Exception ex) { LastSubscriberError = $"{slot.Name}: {ex.Message}"; }
         }
@@ -216,8 +224,9 @@ public sealed class AgentEventHub : IDisposable
         {
             if (_completed) return;
             _completed = true;
-            snapshot = _slots.ToArray();
+            snapshot = _snapshot;
             _slots.Clear();
+            Volatile.Write(ref _snapshot, []);
         }
         foreach (var slot in snapshot)
         {
@@ -238,13 +247,18 @@ public sealed class AgentEventHub : IDisposable
                 return registration;
             }
             _slots.Add(slot);
+            Volatile.Write(ref _snapshot, _slots.ToArray());
         }
         return registration;
     }
 
     private void Remove(Slot slot)
     {
-        lock (_gate) _slots.Remove(slot);
+        lock (_gate)
+        {
+            if (_slots.Remove(slot))
+                Volatile.Write(ref _snapshot, _slots.ToArray());
+        }
     }
 
     private sealed class Registration(AgentEventHub hub, Slot slot) : IDisposable

@@ -99,6 +99,33 @@ internal sealed class InputBuffer
         return matches;
     }
 
+    /// <summary>
+    /// 判断输入是否已经带了参数（命令名之后还有非空白内容）。
+    /// 用来区分「用户已经输完参数」与「只停在命令名上」两种状态。
+    /// </summary>
+    public static bool HasTypedArguments(string input, string command)
+    {
+        if (string.IsNullOrEmpty(input) || string.IsNullOrEmpty(command)) return false;
+        if (!input.StartsWith(command, StringComparison.OrdinalIgnoreCase)) return false;
+        if (input.Length <= command.Length || input[command.Length] != ' ') return false;
+        return input.AsSpan(command.Length + 1).Trim().Length > 0;
+    }
+
+    /// <summary>
+    /// 候选被回车接受时是否应当直接提交，而不是回填命令等用户补参数。
+    /// 规则：
+    ///   - 用户已经手动补了参数 → 提交（按原输入执行）；
+    ///   - 命令本身声明了参数（<see cref="CommandSuggestion.Args"/> 非空）而输入里还没有参数
+    ///     → 不提交，回填「命令 + 空格」把光标停到参数位；
+    ///   - 无参命令 → 提交。
+    /// 纯函数，供 <see cref="TerminalUi"/> 与 E2E 共用。
+    /// </summary>
+    public static bool ShouldSubmitSuggestion(string input, CommandSuggestion pick)
+    {
+        if (pick is null) return false;
+        return HasTypedArguments(input, pick.Command) || string.IsNullOrWhiteSpace(pick.Args);
+    }
+
     // ------------------------------------------------------------------
     // 括号粘贴
     // ------------------------------------------------------------------
