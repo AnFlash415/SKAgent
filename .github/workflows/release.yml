@@ -30,7 +30,9 @@ jobs:
             rid: win-x64
           - os: ubuntu-latest
             rid: linux-x64
-          - os: macos-latest
+          # macos-latest 目前指向 macOS 26 arm64，容量紧张时排队 15 分钟会被取消；
+          # macos-15 也是 arm64 镜像，换标签分散排队。
+          - os: macos-15
             rid: osx-arm64
     runs-on: ${{ matrix.os }}
     steps:
