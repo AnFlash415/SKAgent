@@ -1,0 +1,141 @@
+// SKAgent 包清单（信任根）：往这里加一行 = 决定下次 /pm install 会拉什么。
+// 这个文件应当随项目进版本库；它不会被执行，但它决定了会被安装什么。
+//
+// 字段说明（与远程索引完全一致，只有这个本地文件可以带 sources）：
+//   name    小写字母/数字/-/_，最长 64
+//   type    skill | plugin | tool | mcp-stdio | mcp-http
+//   url     仅 skill / plugin / tool 需要（制品 zip 地址）；MCP 类型不需要，写了会被忽略
+//   sha256  可选，64 位十六进制；缺省时首次安装会记录，之后内容变化会告警（TOFU）
+//   mcp-stdio 需要 command + args；mcp-http 需要 endpoint（可带 headers）
+//
+// 下面全部是 mcp-stdio：它们由 npx / uvx 自行拉取，/pm install 不下载任何文件，
+// 只往 Tool/mcp.json 写一条记录，重启后由宿主合并连接。
+// 需要凭据的（github / brave-search）已在 description 里写明，安装前请先设置环境变量
+// （stdio 传输会继承进程环境变量，不用额外传）。
+//
+// 需要装「技能 / 插件 / 外部工具」时，按下面两段注释里的形状自行添加：
+// 制品地址必须是一个 zip，且解压后的负载根目录（会自动剥掉唯一的一层顶层目录）里
+// 必须含 SKILL.md（技能）、.claude-plugin/plugin.json（插件），外部工具则不能为空。
+//
+//   {"name":"my-skill","type":"skill","version":"1.0.0",
+//    "url":"https://example.com/my-skill-1.0.0.zip",
+//    "sha256":"<64 位十六进制，可留空>",
+//    "description":"这个技能做什么","tags":["..."]},
+//
+//   {"name":"my-plugin","type":"plugin","version":"1.0.0",
+//    "url":"https://example.com/my-plugin-1.0.0.zip",
+//    "description":"这个插件打包了什么","tags":["..."]},
+{
+  "version": 1,
+  "sources": [],
+  "packages": [
+    {
+      "name": "sequential-thinking",
+      "type": "mcp-stdio",
+      "version": "latest",
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-sequential-thinking"],
+      "description": "结构化多步推理：把复杂问题拆成可回溯、可修订的思考步骤，适合排障与方案比较",
+      "tags": ["reasoning", "planning"]
+    },
+    {
+      "name": "memory",
+      "type": "mcp-stdio",
+      "version": "latest",
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-memory"],
+      "description": "跨会话知识图谱记忆（落本地 JSON 文件），适合记录实体与它们的关系",
+      "tags": ["memory", "knowledge"]
+    },
+    {
+      "name": "playwright",
+      "type": "mcp-stdio",
+      "version": "latest",
+      "command": "npx",
+      "args": ["-y", "@playwright/mcp@latest"],
+      "description": "浏览器自动化：打开页面、点击填写、截图、抓控制台，适合前端联调与端到端验证（首次运行会下载浏览器）",
+      "tags": ["browser", "e2e", "frontend"]
+    },
+    {
+      "name": "context7",
+      "type": "mcp-stdio",
+      "version": "latest",
+      "command": "npx",
+      "args": ["-y", "@upstash/context7-mcp"],
+      "description": "按库名检索最新版本文档与代码示例，避免凭记忆写出过期的 API 用法",
+      "tags": ["docs", "reference"]
+    },
+    {
+      "name": "chrome-devtools",
+      "type": "mcp-stdio",
+      "version": "latest",
+      "command": "npx",
+      "args": ["-y", "chrome-devtools-mcp@latest"],
+      "description": "调试运行中的 Chrome：网络请求、控制台、性能快照（需本机已安装 Chrome）",
+      "tags": ["browser", "debug"]
+    },
+    {
+      "name": "sqlite",
+      "type": "mcp-stdio",
+      "version": "latest",
+      "command": "uvx",
+      "args": ["mcp-server-sqlite", "--db-path", "data.db"],
+      "description": "查询与写入 SQLite；安装前把 --db-path 改成你的库文件路径（需已安装 uv）",
+      "tags": ["database", "sqlite"]
+    },
+    {
+      "name": "postgres",
+      "type": "mcp-stdio",
+      "version": "latest",
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-postgres", "postgresql://user:password@localhost:5432/dbname"],
+      "description": "只读查询 PostgreSQL；安装前把连接串改成你自己的（账号只需目标 schema 的读权限）",
+      "tags": ["database", "postgres"]
+    },
+    {
+      "name": "git",
+      "type": "mcp-stdio",
+      "version": "latest",
+      "command": "uvx",
+      "args": ["mcp-server-git", "--repository", "."],
+      "description": "Git 仓库读写操作（status / diff / commit 等）；默认当前目录，可改成仓库绝对路径（需已安装 uv）",
+      "tags": ["git", "vcs"]
+    },
+    {
+      "name": "time",
+      "type": "mcp-stdio",
+      "version": "latest",
+      "command": "uvx",
+      "args": ["mcp-server-time"],
+      "description": "时区换算与当前时间，跨时区排期时避免算错（需已安装 uv）",
+      "tags": ["time", "utility"]
+    },
+    {
+      "name": "github",
+      "type": "mcp-stdio",
+      "version": "latest",
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-github"],
+      "description": "GitHub 仓库 / Issue / PR 操作；需先设置环境变量 GITHUB_PERSONAL_ACCESS_TOKEN",
+      "tags": ["github", "issue", "pull-request"]
+    },
+    {
+      "name": "brave-search",
+      "type": "mcp-stdio",
+      "version": "latest",
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-brave-search"],
+      "description": "网页与本地搜索；需先设置环境变量 BRAVE_API_KEY",
+      "tags": ["search", "web"]
+    },
+    {
+      "name": "everything",
+      "type": "mcp-stdio",
+      "version": "latest",
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-everything"],
+      "description": "MCP 官方自检服务器（add / echo / 长任务等示例工具），用来验证 MCP 通路是否正常",
+      "tags": ["diagnostics", "mcp"]
+    }
+  ]
+}

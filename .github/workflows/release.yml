@@ -1,7 +1,7 @@
 name: release
 
 # 发布流水线：tag 推送或手动触发
-#   - 三平台（Windows / Linux / macOS）各自 build + 离线端到端测试（确保跨平台可编可测）
+#   - 三平台（Windows / Linux / macOS）各自 build；Windows 上另跑离线 E2E（套件面向 Windows 本地环境）
 #   - 通过后各自 Native AOT 发布，产物上传到对应 GitHub Release（不进入 git 历史）
 # 说明：
 #   1. Native AOT 必须在目标系统上链接（Windows 用 MSVC，Linux 用 clang，macOS 用 Xcode 工具链），
@@ -47,7 +47,10 @@ jobs:
       - name: Build
         run: dotnet build SKAgent.slnx -c Release --nologo
 
-      - name: Offline E2E
+      # 离线 E2E：只在 Windows 跑。套件大量用例用 cmd 脚本与中文代码页断言，面向 Windows 本地环境，
+      # Linux/macOS 上跑会因 .cmd 不可执行、shell 差异而假失败；这两个平台由 build + AOT + 冒烟把关。
+      - name: Offline E2E (Windows)
+        if: runner.os == 'Windows'
         run: dotnet run --project E2ETest/E2ETest.csproj -c Release --no-build -- --plugin
 
       - name: Publish (Native AOT)

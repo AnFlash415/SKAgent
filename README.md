@@ -70,7 +70,7 @@ dotnet run -c Release -- -p "总结上次的改动" \
 ## 环境要求
 
 - **.NET 10 SDK**（目标框架 `net10.0`，SDK 9 及以下无法构建）
-- Windows 10+ / Linux / macOS（发布配置面向 `win-x64`；构建与离线测试跨平台）
+- Windows 10+ / Linux / macOS（构建跨平台；本地发布配置面向 `win-x64`，三平台 Native AOT 由 CI 产出；离线 E2E 套件目前面向 Windows 本地环境）
 - 一个 **OpenAI 兼容网关**（本地或远程），例如 `http://127.0.0.1:8318/v1`
 - 可选：`git`（Git 相关命令）、`gh`（`/pr`、`/pr-comments`）、Node.js（`npx` 启动的 MCP 服务器）
 
@@ -113,7 +113,7 @@ dotnet publish SKAgent -c Release -p:PublishProfile=win-x64-aot
 
 4. 发布 Release 资产：
 
-- `.github/workflows/release.yml` 在推送 `v*` tag（或手动触发）时，用 GitHub Actions 的 Windows / Linux / macOS 各自构建、跑离线 E2E，并编译 Native AOT 发布包（`win-x64` / `linux-x64` / `osx-arm64`），自动上传到对应的 GitHub Release。
+- `.github/workflows/release.yml` 在推送 `v*` tag（或手动触发）时，用 GitHub Actions 的 Windows / Linux / macOS 各自构建（Windows 上另跑离线 E2E），并编译 Native AOT 发布包（`win-x64` / `linux-x64` / `osx-arm64`），自动上传到对应的 GitHub Release。
 - 已发布的 `v0.7.0` Release 附带 `SKAgent-v0.7.0-win-x64-r2r.zip`（Windows x64 自包含，ReadyToRun 预编译，由维护者本机构建；后续版本的 AOT 包由上面的流水线产出）。
 - Native AOT 必须在各自操作系统上链接，不能交叉编译；二进制资产只放 GitHub Release，不进 git 历史。
 

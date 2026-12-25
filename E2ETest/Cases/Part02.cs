@@ -1942,8 +1942,14 @@ partial class Program
             var lifeRoot = Path.Combine(Path.GetTempPath(), "skagent-lifehook-" + Guid.NewGuid().ToString("N")[..8]);
             Directory.CreateDirectory(lifeRoot);
             var isWinHook = OperatingSystem.IsWindows();
-            var echoEventPrompt = isWinHook ? "echo %AGENT_EVENT%:%AGENT_PROMPT%" : "echo \"$AGENT_EVENT:$AGENT_PROMPT\"";
-            var echoEventReply = isWinHook ? "echo %AGENT_EVENT%:%AGENT_REPLY%" : "echo \"$AGENT_EVENT:$AGENT_REPLY\"";
+            // Windows：cmd 默认按 OEM 代码页（英文 runner 为 437）回显环境变量，中文会变 `?`；
+            // 先切 UTF-8 再 echo，输出的中文才完整。
+            var echoEventPrompt = isWinHook
+                ? "chcp 65001>nul & echo %AGENT_EVENT%:%AGENT_PROMPT%"
+                : "echo \"$AGENT_EVENT:$AGENT_PROMPT\"";
+            var echoEventReply = isWinHook
+                ? "chcp 65001>nul & echo %AGENT_EVENT%:%AGENT_REPLY%"
+                : "echo \"$AGENT_EVENT:$AGENT_REPLY\"";
             var blockCmd = isWinHook ? "echo nope & exit /b 3" : "echo nope; exit 3";
             var warnCmd = isWinHook ? "echo warn & exit /b 2" : "echo warn; exit 2";
 

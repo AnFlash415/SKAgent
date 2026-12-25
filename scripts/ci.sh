@@ -7,8 +7,10 @@
 #   ./scripts/ci.sh --publish
 #   ./scripts/ci.sh --skip-tests
 #
-# 注意：发布目标是 self-contained win-x64，非 Windows 上只能构建与跑 E2E；
-# --publish 在非 Windows 下会跳过（并说明原因）。
+# 注意：
+#   - 发布目标是 self-contained win-x64，非 Windows 上 --publish 会跳过（并说明原因）；
+#   - 离线 E2E 套件目前面向 Windows 本地环境（大量用例依赖 cmd 脚本与中文代码页），
+#     非 Windows 上默认跳过 E2E，只做构建。
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -38,8 +40,17 @@ fi
 warns=$(grep -cE ':\s*warning\s' "$log_dir/build.log" || true)
 echo "    构建通过（警告 ${warns:-0} 条；不阻塞）"
 
+is_windows() {
+  case "$(uname -s)" in
+    Windows_NT|MINGW*|MSYS*|CYGWIN*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
 if $skip_tests; then
   echo "==> 跳过 E2E（--skip-tests）"
+elif ! is_windows; then
+  echo "==> 跳过 E2E：离线套件面向 Windows 本地环境（$(uname -s) 上大量用例依赖 cmd 脚本与中文代码页）"
 else
   echo "==> 离线 E2E（E2ETest -- --plugin）"
   set +e

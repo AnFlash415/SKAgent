@@ -11,10 +11,12 @@ obj/
 
 # 注意：.skagent/ 不能整目录忽略——SKAgent/.skagent/ 下是随程序分发的资产
 # （Skills/Tool/Commands/Agents/Knowledge，删了功能就缺一块），必须进版本库。
-# 项目根 .skagent/ 下的 settings.json / pm.json / components.lock 与 settings.local.json
+# 项目根 .skagent/ 下的 settings.json / components.lock / settings.local.json
 # 属于本机配置（MCP 清单、包记录、网关地址因人而异），不随源码分发；
 # 用户运行状态在 ~/.skagent/，不在仓库里。
-/.skagent/
+# pm.json 是预置包清单（公开 MCP 预设，不含个人凭据），E2E 3.164 也要求它随仓库分发。
+/.skagent/*
+!/.skagent/pm.json
 
 # 本机设置（分层设置里优先级最高/最低的那层，因人而异）
 SKAgent/.skagent/settings.local.json

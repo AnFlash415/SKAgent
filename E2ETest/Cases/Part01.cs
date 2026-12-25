@@ -1915,7 +1915,11 @@ partial class Program
             var prePass = isWin ? "echo ok" : "echo ok";
             var postName = isWin ? "echo %AGENT_TOOL_NAME%" : "echo $AGENT_TOOL_NAME";
             var postFail = isWin ? "echo warn & exit /b 2" : "echo warn; exit 2";
-            var postEchoResult = isWin ? "echo %AGENT_TOOL_RESULT%" : "echo $AGENT_TOOL_RESULT";
+            // Windows：cmd 默认用 OEM 代码页（英文 runner 上是 437）回显环境变量，中文会变 `?`；
+            // 先切到 UTF-8 再 echo，输出才不会被代码页吃掉（本机中文 Windows 上也无害）。
+            var postEchoResult = isWin
+                ? "chcp 65001>nul & echo %AGENT_TOOL_RESULT%"
+                : "echo $AGENT_TOOL_RESULT";
 
             // 匹配规则：正则（大小写不敏感）、默认 .*、非法正则跳过、事件非法跳过
             var runner = new ToolHookRunner(new[]
