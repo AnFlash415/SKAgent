@@ -9,7 +9,9 @@ name: release
 #   2. Linux AOT 需要 clang + zlib1g-dev，macOS AOT 需要 Xcode 命令行工具（runner 自带）；
 #   3. Release 资产只包含程序本体与随程序分发的 .skagent/ 资产、SKAgent.md、appsettings.json（占位配置），
 #      不含 .pdb 调试符号；
-#   4. 手动触发时标签取 SKAgent.csproj 里的 <Version>（v<Version>），已存在 Release 时追加资产。
+#   4. 手动触发时标签取 SKAgent.csproj 里的 <Version>（v<Version>），已存在 Release 时追加资产；
+#   5. macOS arm64 runner 由 GitHub 按容量排队，负载高时 15 分钟未分配会被自动取消（详见 job 内注释）——
+#      该 job 设为非阻断：被取消/失败时仍照常发布已成功的其他平台产物，macOS 产物待 runner 可用时再补。
 on:
   push:
     tags:
@@ -28,13 +30,18 @@ jobs:
         include:
           - os: windows-latest
             rid: win-x64
+            experimental: false
           - os: ubuntu-latest
             rid: linux-x64
-          # macos-latest 目前指向 macOS 26 arm64，容量紧张时排队 15 分钟会被取消；
-          # macos-15 也是 arm64 镜像，换标签分散排队。
+            experimental: false
+          # macos-latest 指向 macOS 26 arm64，容量紧张时排队 15 分钟会被取消；macos-15 同是 arm64 镜像。
+          # GitHub 注释：Due to capacity constraints, jobs targeting macOS arm64 runners may experience longer queue times.
+          # 故设为 experimental（continue-on-error），不让它阻塞 release job。
           - os: macos-15
             rid: osx-arm64
+            experimental: true
     runs-on: ${{ matrix.os }}
+    continue-on-error: ${{ matrix.experimental }}
     steps:
       - uses: actions/checkout@v4
 
@@ -99,11 +106,14 @@ jobs:
   release:
     name: release
     needs: publish
+    # always()：即使 macOS job 被取消（runner 容量）或某个平台失败，也把已成功的产物上传
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
       - uses: actions/download-artifact@v4
+        continue-on-error: true
         with:
           path: artifacts
 
@@ -118,6 +128,11 @@ jobs:
             tag="v${ver}"
           fi
           mapfile -d '' files < <(find artifacts -type f \( -name '*.zip' -o -name '*.tar.gz' \) -print0)
+          if [ ${#files[@]} -eq 0 ]; then
+            echo "本次没有可上传的发布产物（各平台构建均未产出）。"
+            exit 0
+          fi
+          echo "待上传: ${files[*]}"
           if gh release view "${tag}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
             gh release upload "${tag}" --repo "${GITHUB_REPOSITORY}" --clobber "${files[@]}"
           else
