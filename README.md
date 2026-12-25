@@ -111,6 +111,12 @@ dotnet publish SKAgent -c Release -p:PublishProfile=win-x64-aot
 
 产物位于 `SKAgent/bin/Release/net10.0/publish/win-x64-r2r/`（或 `win-x64-aot/`）。
 
+4. 发布 Release 资产：
+
+- `.github/workflows/release.yml` 在推送 `v*` tag（或手动触发）时，用 GitHub Actions 的 Windows / Linux / macOS 各自构建、跑离线 E2E，并编译 Native AOT 发布包（`win-x64` / `linux-x64` / `osx-arm64`），自动上传到对应的 GitHub Release。
+- 已发布的 `v0.7.0` Release 附带 `SKAgent-v0.7.0-win-x64-r2r.zip`（Windows x64 自包含，ReadyToRun 预编译，由维护者本机构建；后续版本的 AOT 包由上面的流水线产出）。
+- Native AOT 必须在各自操作系统上链接，不能交叉编译；二进制资产只放 GitHub Release，不进 git 历史。
+
 ## 测试与本地 CI
 
 `E2ETest` 直接编译 SKAgent 源文件做端到端断言（离线用例约 400 组、2100+ 条断言，覆盖工具、终端渲染、上下文、权限、会话、插件等）：

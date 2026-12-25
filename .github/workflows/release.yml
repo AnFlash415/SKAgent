@@ -1,0 +1,124 @@
+name: release
+
+# 发布流水线：tag 推送或手动触发
+#   - 三平台（Windows / Linux / macOS）各自 build + 离线端到端测试（确保跨平台可编可测）
+#   - 通过后各自 Native AOT 发布，产物上传到对应 GitHub Release（不进入 git 历史）
+# 说明：
+#   1. Native AOT 必须在目标系统上链接（Windows 用 MSVC，Linux 用 clang，macOS 用 Xcode 工具链），
+#      所以每个平台是一个独立 job（不交叉编译）；
+#   2. Linux AOT 需要 clang + zlib1g-dev，macOS AOT 需要 Xcode 命令行工具（runner 自带）；
+#   3. Release 资产只包含程序本体与随程序分发的 .skagent/ 资产、SKAgent.md、appsettings.json（占位配置），
+#      不含 .pdb 调试符号；
+#   4. 手动触发时标签取 SKAgent.csproj 里的 <Version>（v<Version>），已存在 Release 时追加资产。
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    name: ${{ matrix.rid }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            rid: win-x64
+          - os: ubuntu-latest
+            rid: linux-x64
+          - os: macos-latest
+            rid: osx-arm64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Linux AOT prerequisites
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y clang zlib1g-dev
+
+      - name: Build
+        run: dotnet build SKAgent.slnx -c Release --nologo
+
+      - name: Offline E2E
+        run: dotnet run --project E2ETest/E2ETest.csproj -c Release --no-build -- --plugin
+
+      - name: Publish (Native AOT)
+        run: dotnet publish SKAgent/SKAgent.csproj -c Release -r ${{ matrix.rid }} -p:PublishAot=true --self-contained true -o publish/${{ matrix.rid }} --nologo
+
+      - name: Package
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "publish/${{ matrix.rid }}"
+          rm -f SKAgent.pdb
+          cd ..
+          tag="${GITHUB_REF_NAME}"
+          if [ "${GITHUB_REF_TYPE}" != "tag" ]; then
+            ver="$(grep -o '<Version>[^<]*' ../SKAgent/SKAgent.csproj | sed 's/<Version>//' | tr -d '[:space:]')"
+            tag="v${ver}"
+          fi
+          echo "TAG=${tag}" >> "$GITHUB_ENV"
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            powershell -NoProfile -Command "Compress-Archive -Path '${{ matrix.rid }}/SKAgent.exe','${{ matrix.rid }}/appsettings.json','${{ matrix.rid }}/SKAgent.md','${{ matrix.rid }}/.skagent' -DestinationPath 'SKAgent-${tag}-${{ matrix.rid }}-aot.zip' -Force"
+          else
+            tar -czf "SKAgent-${tag}-${{ matrix.rid }}-aot.tar.gz" -C "${{ matrix.rid }}" SKAgent appsettings.json SKAgent.md .skagent
+          fi
+
+      - name: Smoke test
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "publish/${{ matrix.rid }}"
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            ./SKAgent.exe --version
+          else
+            ./SKAgent --version
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SKAgent-${{ matrix.rid }}-aot
+          path: |
+            publish/*.zip
+            publish/*.tar.gz
+          retention-days: 7
+
+  release:
+    name: release
+    needs: publish
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          if [ "${GITHUB_REF_TYPE}" != "tag" ]; then
+            ver="$(grep -o '<Version>[^<]*' SKAgent/SKAgent.csproj | sed 's/<Version>//' | tr -d '[:space:]')"
+            tag="v${ver}"
+          fi
+          mapfile -d '' files < <(find artifacts -type f \( -name '*.zip' -o -name '*.tar.gz' \) -print0)
+          if gh release view "${tag}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "${tag}" --repo "${GITHUB_REPOSITORY}" --clobber "${files[@]}"
+          else
+            gh release create "${tag}" --repo "${GITHUB_REPOSITORY}" \
+              --title "SKAgent ${tag}" \
+              --notes "自动构建的 Native AOT 发布包（Windows / Linux / macOS）。"
+            # release 创建成功后再上传资产（避免 --target 未指向正确提交）
+            gh release upload "${tag}" --repo "${GITHUB_REPOSITORY}" --clobber "${files[@]}"
+          fi
