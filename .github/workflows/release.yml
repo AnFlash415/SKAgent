@@ -5,7 +5,7 @@ name: release
 #   - 通过后各自 Native AOT 发布，产物上传到对应 GitHub Release（不进入 git 历史）
 # 说明：
 #   1. Native AOT 必须在目标系统上链接（Windows 用 MSVC，Linux 用 clang，macOS 用 Xcode 工具链），
-#      所以每个平台是一个独立 job（不交叉编译）；
+#      所以每个平台是一个独立 job；macOS 上另在 x64 镜像交叉编到 osx-arm64（.NET 支持同一 macOS 上 x64↔arm64 交叉编译）；
 #   2. Linux AOT 需要 clang + zlib1g-dev，macOS AOT 需要 Xcode 命令行工具（runner 自带）；
 #   3. Release 资产只包含程序本体与随程序分发的 .skagent/ 资产、SKAgent.md、appsettings.json（占位配置），
 #      不含 .pdb 调试符号；
