@@ -26,7 +26,8 @@
   </ItemGroup>
 
   <ItemGroup>
-    <!-- 工具注册源生成器：[Tool] 描述符 / 无反射调用代码 / [ToolContract] 表（只作分析器，不进输出） -->
+    <!-- 工具注册源生成器：[Tool] 描述符 / 无反射调用代码 / [ToolContract] 表（只作分析器，不进输出）。
+         发布参数（PublishAot 等）由生成器 csproj 的 TreatAsLocalProperty 自行隔离，这里不用额外排除。 -->
     <ProjectReference Include="..\SKAgent.Generators\SKAgent.Generators.csproj" OutputItemType="Analyzer" ReferenceOutputAssembly="false" />
   </ItemGroup>
 

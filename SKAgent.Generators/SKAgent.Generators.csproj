@@ -1,4 +1,5 @@
-<Project Sdk="Microsoft.NET.Sdk">
+<!-- TreatAsLocalProperty：让下面盖掉的发布属性能够压过命令行全局属性（见 PropertyGroup 内注释） -->
+<Project Sdk="Microsoft.NET.Sdk" TreatAsLocalProperty="PublishAot;PublishTrimmed;SelfContained;RuntimeIdentifier;PublishSingleFile">
 
   <!--
     工具注册源生成器：为每个带 [Tool] 方法的类生成工具描述符（Schema 常量 + 无反射的绑定 / 调用代码），
@@ -11,6 +12,17 @@
     <EnforceExtendedAnalyzerRules>true</EnforceExtendedAnalyzerRules>
     <!-- 生成器跑在编译器进程里，不需要也不应该带出依赖 -->
     <IncludeBuildOutput>false</IncludeBuildOutput>
+    <!--
+      发布时 `dotnet publish SKAgent -r <rid> -p:PublishAot=true` 的 PublishAot / SelfContained /
+      RuntimeIdentifier / PublishTrimmed 等是全局属性，会沿 ProjectReference 传进来，
+      而 netstandard2.0 不支持 AOT → NETSDK1207。生成器只作为分析器在编译期运行，
+      这些发布属性与它无关，显式盖掉后与宿主项目的发布参数解耦。
+    -->
+    <PublishAot>false</PublishAot>
+    <PublishTrimmed>false</PublishTrimmed>
+    <SelfContained>false</SelfContained>
+    <PublishSingleFile>false</PublishSingleFile>
+    <RuntimeIdentifier></RuntimeIdentifier>
   </PropertyGroup>
 
   <ItemGroup>
