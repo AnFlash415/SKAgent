@@ -139,4 +139,4 @@ bash scripts/ci.sh                                        # --skip-tests / --pub
 
 ## 许可证
 
-本项目基于 [Apache License 2.0](LICENSE) 开源（Copyright 2026 anflash）。
+本项目基于 [Apache License 2.0](LICENSE) 开源（Copyright 2026 AnFlash415）。
