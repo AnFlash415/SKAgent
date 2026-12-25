@@ -31,15 +31,19 @@ jobs:
           - os: windows-latest
             rid: win-x64
             experimental: false
+            cross: false
           - os: ubuntu-latest
             rid: linux-x64
             experimental: false
-          # macos-latest 指向 macOS 26 arm64，容量紧张时排队 15 分钟会被取消；macos-15 同是 arm64 镜像。
-          # GitHub 注释：Due to capacity constraints, jobs targeting macOS arm64 runners may experience longer queue times.
-          # 故设为 experimental（continue-on-error），不让它阻塞 release job。
-          - os: macos-15
+            cross: false
+          # macOS arm64 托管 runner 容量长期紧张（GitHub 注释：Due to capacity constraints, jobs targeting
+          # macOS arm64 runners may experience longer queue times），排队 15 分钟即被自动取消。
+          # 改用 x64 镜像 macos-15-intel 交叉编到 osx-arm64——.NET Native AOT 官方支持同一 macOS 上
+          # x64/arm64 交叉编译（Xcode 自带两套工具链）。交叉产物不能在 x64 宿主机执行，冒烟改用 file 校验架构。
+          - os: macos-15-intel
             rid: osx-arm64
             experimental: true
+            cross: true
     runs-on: ${{ matrix.os }}
     continue-on-error: ${{ matrix.experimental }}
     steps:
@@ -85,6 +89,7 @@ jobs:
           fi
 
       - name: Smoke test
+        if: ${{ matrix.cross == false }}
         shell: bash
         run: |
           set -euo pipefail
@@ -94,6 +99,16 @@ jobs:
           else
             ./SKAgent --version
           fi
+
+      # 交叉编译产物（x64 宿主机编出的 arm64 Mach-O）无法在本机执行，改为校验架构。
+      - name: Verify cross-compiled binary
+        if: ${{ matrix.cross == true }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          bin="publish/${{ matrix.rid }}/SKAgent"
+          file "$bin"
+          file "$bin" | grep -q 'arm64'
 
       - uses: actions/upload-artifact@v4
         with:
