@@ -1942,13 +1942,14 @@ partial class Program
             var lifeRoot = Path.Combine(Path.GetTempPath(), "skagent-lifehook-" + Guid.NewGuid().ToString("N")[..8]);
             Directory.CreateDirectory(lifeRoot);
             var isWinHook = OperatingSystem.IsWindows();
-            // Windows：cmd 默认按 OEM 代码页（英文 runner 为 437）回显环境变量，中文会变 `?`；
-            // 先切 UTF-8 再 echo，输出的中文才完整。
+            // Windows：cmd 的 echo 按控制台 OEM 代码页输出（英文 runner 上是 437，中文会被打成 `?`），
+            // 换 `chcp 65001` 也救不了内建 echo；改用 PowerShell 以 UTF-8 原样写出，与代码页无关。
+            const string psEchoPrefix = "powershell -NoProfile -NonInteractive -Command \"[Console]::OutputEncoding=[Text.Encoding]::UTF8; [Console]::Out.Write(";
             var echoEventPrompt = isWinHook
-                ? "chcp 65001>nul & echo %AGENT_EVENT%:%AGENT_PROMPT%"
+                ? psEchoPrefix + "$env:AGENT_EVENT + ':' + $env:AGENT_PROMPT)\""
                 : "echo \"$AGENT_EVENT:$AGENT_PROMPT\"";
             var echoEventReply = isWinHook
-                ? "chcp 65001>nul & echo %AGENT_EVENT%:%AGENT_REPLY%"
+                ? psEchoPrefix + "$env:AGENT_EVENT + ':' + $env:AGENT_REPLY)\""
                 : "echo \"$AGENT_EVENT:$AGENT_REPLY\"";
             var blockCmd = isWinHook ? "echo nope & exit /b 3" : "echo nope; exit 3";
             var warnCmd = isWinHook ? "echo warn & exit /b 2" : "echo warn; exit 2";

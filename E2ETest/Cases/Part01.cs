@@ -1913,13 +1913,12 @@ partial class Program
             var isWin = OperatingSystem.IsWindows();
             var preBlock = isWin ? "echo blocked & exit /b 3" : "echo blocked; exit 3";
             var prePass = isWin ? "echo ok" : "echo ok";
-            var postName = isWin ? "echo %AGENT_TOOL_NAME%" : "echo $AGENT_TOOL_NAME";
+            // Windows：cmd 的 echo 按控制台 OEM 代码页输出（英文 runner 上是 437，中文环境变量会被打成 `?`），
+            // 换 `chcp 65001` 也救不了内建 echo；改用 PowerShell 以 UTF-8 原样写出，与代码页无关。
+            const string psEchoPrefix = "powershell -NoProfile -NonInteractive -Command \"[Console]::OutputEncoding=[Text.Encoding]::UTF8; [Console]::Out.Write(";
+            var postName = isWin ? psEchoPrefix + "$env:AGENT_TOOL_NAME)\"" : "echo $AGENT_TOOL_NAME";
             var postFail = isWin ? "echo warn & exit /b 2" : "echo warn; exit 2";
-            // Windows：cmd 默认用 OEM 代码页（英文 runner 上是 437）回显环境变量，中文会变 `?`；
-            // 先切到 UTF-8 再 echo，输出才不会被代码页吃掉（本机中文 Windows 上也无害）。
-            var postEchoResult = isWin
-                ? "chcp 65001>nul & echo %AGENT_TOOL_RESULT%"
-                : "echo $AGENT_TOOL_RESULT";
+            var postEchoResult = isWin ? psEchoPrefix + "$env:AGENT_TOOL_RESULT)\"" : "echo $AGENT_TOOL_RESULT";
 
             // 匹配规则：正则（大小写不敏感）、默认 .*、非法正则跳过、事件非法跳过
             var runner = new ToolHookRunner(new[]
