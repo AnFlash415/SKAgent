@@ -67,6 +67,15 @@ if (cli.DebugCategories != DebugLog.Category.None || cli.Verbose)
 if (DebugLog.LogFileError is { } logError)
     Console.Error.WriteLine($"! {logError}（诊断日志仅输出到 stderr）");
 
+// 安装向导（--setup）：与 --help/--version 同一层级的终止型模式——不建会话、不连网关、不进全屏，
+// 打印现状/配置网关/可加 PATH 后直接退出（--setup --check 只读、--setup --add-to-path 只加 PATH）。
+// 必须在 -p 分支与单实例锁之前：它不是一次 Agent 会话。
+if (cli.ShowSetup)
+{
+    Environment.ExitCode = SetupCommand.Run(cli, settings, AppContext.BaseDirectory);
+    return;
+}
+
 // 无界面模式：不打印横幅、不建输入栏，只跑一轮；结果写 stdout，日志走 stderr。
 if (cli.Mode == CliOptions.RunMode.Print)
 {

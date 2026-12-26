@@ -67,7 +67,54 @@ dotnet run -c Release -- -p "总结上次的改动" \
 
 更详细的模块说明、设计取舍与踩坑记录见 [SKAgent/README.md](SKAgent/README.md)。
 
-## 环境要求
+## 下载发布包使用（普通用户，不需要 .NET）
+
+到 GitHub Releases 下载对应平台的压缩包并解压到**一个固定目录**（不要只拷走可执行文件）：
+
+| 平台 | 资产 | 说明 |
+|---|---|---|
+| Windows x64 | `SKAgent-v0.7.1-win-x64-aot.zip`（或 `-r2r.zip`） | 解压后得到 `SKAgent.exe` + `appsettings.json` + `SKAgent.md` + `.skagent/` |
+| Linux x64 | `SKAgent-v0.7.1-linux-x64-aot.tar.gz` | `tar -xzf …` 解压；如无执行权限先 `chmod +x SKAgent` |
+| macOS arm64 (Apple Silicon) | `SKAgent-v0.7.1-osx-arm64-aot.tar.gz` | `chmod +x SKAgent`；首次运行若被拦截执行 `xattr -d com.apple.quarantine ./SKAgent` |
+
+**首次使用先跑安装向导**（只打印现状不改东西用 `--setup --check`）：
+
+```cmd
+:: Windows：在解压目录打开 cmd 或 PowerShell
+SKAgent.exe --setup
+```
+
+向导做四件事：① 打印现状（程序目录、配置文件路径、网关/模型、API Key 是否仍是占位值、是否已加入 PATH、当前目录是否有项目设置层会覆盖）；② 逐项输入**网关地址 BaseUrl / API Key / 模型 Model**（每项直接回车 = 保留当前值；写进**程序同目录**的 `appsettings.json`，写前自动备份为 `appsettings.json.bak`，配一次所有项目通用）；③ 询问是否把程序目录加入当前用户 PATH（Windows 直接写用户级 PATH，新开终端生效）；④ 打印使用说明。非交互终端（管道/重定向）下跳过向导，只打印现状与说明。
+
+**开始使用**（先 `cd` 到要操作的项目目录，程序以启动时的当前目录作为工作目录）：
+
+```cmd
+:: 方式一：完整路径（PowerShell 里路径前要加 &）
+cd /d D:\你的项目
+E:\Tools\SKAgent-v0.7.1-win-x64-aot\SKAgent.exe
+
+:: 方式二：已通过 --setup 或 --setup --add-to-path 加入 PATH 后（新开终端）
+cd /d D:\你的项目
+SKAgent
+```
+
+常用启动方式：
+
+```cmd
+SKAgent                                              :: 交互对话（/help 看命令，/exit 退出）
+SKAgent --dangerously-skip-permissions               :: 跳过改文件的权限确认（命令护栏与钩子仍生效，知道风险再用）
+SKAgent --resume 20261226-090012                     :: 续聊指定会话（须在同一项目目录启动）
+SKAgent -c                                           :: 续接最近一次会话
+SKAgent --setup --check                              :: 只读检查当前配置与 PATH
+SKAgent --setup --add-to-path                        :: 仅把程序目录加入当前用户 PATH
+```
+
+- **会话 ID 在哪看**：就是会话创建时间，形如 `20261226-090012`。启动横幅的「当前会话」行、会话内 `/status` 或 `/sessions`、退出时打印的 `--resume` 提示、`-p --output-format json` 结果里的 `session_id` 都会显示。会话保存在 `~/.skagent/<项目键>/Sessions/`，**换目录启动找不到原会话**。
+- **Linux / macOS 加 PATH**：向导/`--setup --add-to-path` 只打印一条 `export PATH="$PATH:…"`，自行写进 `~/.bashrc` 或 `~/.zshrc`（程序不擅自改 shell 配置）。
+- **升级**：把新压缩包解压覆盖到原目录即可（`appsettings.json` 的网关配置要保留；如被覆盖先用 `appsettings.json.bak` 或重新跑 `--setup`）。
+- `--setup` 遇到写权限不足（例如装在 `Program Files` 下）会提示失败；把程序放到有写权限的目录后重试。
+
+## 从源码构建（开发者）
 
 - **.NET 10 SDK**（目标框架 `net10.0`，SDK 9 及以下无法构建）
 - Windows 10+ / Linux / macOS（构建跨平台；本地发布配置面向 `win-x64`，三平台 Native AOT 由 CI 产出；离线 E2E 套件目前面向 Windows 本地环境）
@@ -115,12 +162,12 @@ dotnet publish SKAgent -c Release -p:PublishProfile=win-x64-aot
 
 - `.github/workflows/release.yml` 在推送 `v*` tag（或手动触发）时，用 GitHub Actions 的 Windows / Linux / macOS 各自构建（Windows 上另跑离线 E2E），并编译 Native AOT 发布包（`win-x64` / `linux-x64` / `osx-arm64`），自动上传到对应的 GitHub Release。
 - macOS arm64 的托管 runner 容量长期紧张（排队 15 分钟即被自动取消），因此 macOS job 改为在 `macos-15-intel`（x64）上交叉编译 `osx-arm64`——.NET Native AOT 支持同一 macOS 上 x64↔arm64 交叉编译，产物由 `file` 校验为 arm64；该 job 仍设为非阻断（`continue-on-error`），Windows / Linux 照常构建上传。
-- 已发布的 `v0.7.0` Release 附带 `SKAgent-v0.7.0-win-x64-r2r.zip`（Windows x64 自包含，ReadyToRun 预编译，由维护者本机构建）、`SKAgent-v0.7.0-win-x64-aot.zip`、`SKAgent-v0.7.0-linux-x64-aot.tar.gz` 与 `SKAgent-v0.7.0-osx-arm64-aot.tar.gz`（后三者由流水线产出）。
+- 已发布的 `v0.7.1` Release 附带 `SKAgent-v0.7.1-win-x64-r2r.zip`（Windows x64 自包含，ReadyToRun 预编译，由维护者本机构建）、`SKAgent-v0.7.1-win-x64-aot.zip`、`SKAgent-v0.7.1-linux-x64-aot.tar.gz` 与 `SKAgent-v0.7.1-osx-arm64-aot.tar.gz`（后三者由流水线产出）。首次使用运行 `SKAgent.exe --setup`（或 `--setup --check` 只读查看）即可配置网关并打印使用说明。
 - Native AOT 不能跨操作系统编译（需要目标平台的链接器与 SDK），同一系统内 x64↔arm64 交叉编译可行；二进制资产只放 GitHub Release，不进 git 历史。
 
 ## 测试与本地 CI
 
-`E2ETest` 直接编译 SKAgent 源文件做端到端断言（离线用例约 400 组、2100+ 条断言，覆盖工具、终端渲染、上下文、权限、会话、插件等）：
+`E2ETest` 直接编译 SKAgent 源文件做端到端断言（离线用例 406 组、2181 条断言，覆盖工具、终端渲染、上下文、权限、会话、插件、安装向导等）：
 
 ```bash
 cd E2ETest

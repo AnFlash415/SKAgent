@@ -60,6 +60,7 @@ await Part17(cmdArgs, onlyPlugin, onlyChat, root, skillsDir);   // 测试 3.259 
 Part18(cmdArgs, onlyPlugin, onlyChat, root, skillsDir);   // 测试 3.286 – 3.361
 Part19(cmdArgs, onlyPlugin, onlyChat, root, skillsDir);   // 测试 3.362 – 3.369
 Part20(cmdArgs, onlyPlugin, onlyChat, root, skillsDir);   // 测试 3.370 – 3.400
+Part21(cmdArgs, onlyPlugin, onlyChat, root, skillsDir);   // 测试 3.401 – 3.403
 
 // -----------------------------------------------------------------
 // 4. 网关对话（Agent 自动调用技能插件）

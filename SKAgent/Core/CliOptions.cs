@@ -184,6 +184,15 @@ public sealed class CliOptions
     /// <summary>打印版本后退出（<c>-v/--version</c>）。</summary>
     public bool ShowVersion { get; init; }
 
+    /// <summary>安装向导（<c>--setup</c>）：打印现状 → 配置网关 → 可加 PATH → 打印使用说明后退出（不进会话）。</summary>
+    public bool ShowSetup { get; init; }
+
+    /// <summary>配合 <c>--setup</c>：只检查并打印现状与使用说明，不改任何文件/环境（<c>--setup --check</c>）。</summary>
+    public bool SetupCheck { get; init; }
+
+    /// <summary>配合 <c>--setup</c>：把本程序所在目录追加到用户 PATH（<c>--setup --add-to-path</c>）。</summary>
+    public bool SetupAddToPath { get; init; }
+
     /// <summary>解析/校验错误（非空时以退出码 2 结束）。</summary>
     public string? Error { get; init; }
 
@@ -211,6 +220,9 @@ public sealed class CliOptions
         var mode = RunMode.Interactive;
         var help = false;
         var version = false;
+        var setup = false;
+        var setupCheck = false;
+        var setupAddToPath = false;
         string? prompt = null;
         var format = "text";
         var inputFormat = "text";
@@ -263,6 +275,18 @@ public sealed class CliOptions
 
                 case "-v" or "--version":
                     version = true;
+                    break;
+
+                case "--setup":
+                    setup = true;
+                    break;
+
+                case "--check":
+                    setupCheck = true;
+                    break;
+
+                case "--add-to-path":
+                    setupAddToPath = true;
                     break;
 
                 case "-p" or "--print":
@@ -683,6 +707,13 @@ public sealed class CliOptions
         if (settingsFile is not null && error is null)
             error = ValidateSettingsFile(settingsFile);
 
+        // --setup 是独立的终止型模式（打印现状/改配置后退出），不与执行任务的 -p 混用；
+        // --check / --add-to-path 只是它的修饰开关，单独出现时多半是漏写了 --setup。
+        if (setup && mode == RunMode.Print && !help && !version && error is null)
+            error = "--setup 不能与 -p/--print 同时使用";
+        if ((setupCheck || setupAddToPath) && !setup && !help && !version && error is null)
+            error = "--check / --add-to-path 只能配合 --setup 使用（例: SKAgent --setup --check）";
+
         return new CliOptions
         {
             Mode = mode,
@@ -715,6 +746,9 @@ public sealed class CliOptions
             GoalAutoContinue = goalAutoContinue,
             ShowHelp = help,
             ShowVersion = version,
+            ShowSetup = setup,
+            SetupCheck = setupCheck,
+            SetupAddToPath = setupAddToPath,
             Error = error,
         };
     }
@@ -925,6 +959,9 @@ public sealed class CliOptions
                                       等同 --permission-mode bypassPermissions：自动接受编辑、
                                       不限制工具、项目外目录自动授权（命令护栏与钩子仍生效）
               --resume <会话ID>       续聊既有会话（可与 -p 组合）
+              --setup                 安装向导：查看当前配置 → 配置网关 → 可加入 PATH → 打印使用说明后退出
+              --setup --check         只检查并打印现状与使用说明，不改任何文件或环境变量
+              --setup --add-to-path   把本程序所在目录加入当前用户 PATH（Windows 用户级；其它平台打印命令）
           -h, --help                  显示本帮助
           -v, --version               显示版本（程序集 / 运行时 / 配置模型）
 

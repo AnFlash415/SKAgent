@@ -8,7 +8,7 @@
     <!-- 控制台输出编码，配合中文显示 -->
     <InvariantGlobalization>false</InvariantGlobalization>
     <!-- 版本号：版本参数与启动横幅共用（语义化：主版本=阶段） -->
-    <Version>0.7.0</Version>
+    <Version>0.7.1</Version>
     <!-- AOT 就绪：开启裁剪/AOT/单文件分析器（只作用于本项目；警告等级不提升，遵守 Directory.Build.props 约定）。
          JSON 一律走源生成上下文 Core/AppJsonContext.cs，一次性载荷直接写 JsonObject。 -->
     <IsAotCompatible>true</IsAotCompatible>
