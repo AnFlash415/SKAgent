@@ -1902,8 +1902,11 @@ partial class Program
             var okNoteBoth394 = g5a.Contains("\"count\": 0")
                 && g5a.Contains("依赖目录") && g5a.Contains("includeDependencies")
                 && g5a.Contains("构建产物") && g5a.Contains("bin/Release");
+            // path 指到 src/：src 下只剪到 bin（构建产物），没有 node_modules 目录被剪——
+            // 零结果说明只点名**真正遇到并剪掉**的类别，不再误报「依赖目录 / includeDependencies」（3.404）。
             var g5b = fs394.Glob("**/*.nope", path: "src");
-            var okNoteSub394 = g5b.Contains("构建产物") && g5b.Contains("依赖目录");
+            var okNoteSub394 = g5b.Contains("构建产物") && !g5b.Contains("依赖目录")
+                && g5b.Contains("path（src）");
             var g5c = fs394.Glob("**/*.nope", includeDependencies: true);
             var okNoteBuildOnly394 = g5c.Contains("构建产物")
                 && !g5c.Contains("includeDependencies")

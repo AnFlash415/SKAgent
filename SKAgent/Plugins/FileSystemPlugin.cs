@@ -2142,14 +2142,18 @@ public sealed partial class FileSystemPlugin
         var errors = new List<string>();
         var ranges = new List<(int Start, int Length, string New)>();
         var looseNotes = new List<string>();
+        // 整批 edits 都没有 oldText：这是「参数整体退化/残缺」（模型只吐出了 newText 的尾段或空对象），
+        // 不是某一条的字段名拼写错——两者混在一起报会让模型反复「检查拼写」而永远修不好
+        // （会话 20261224-114818：147 次 edit_file 只成功 1 次，全是 [{},{"newText":"尾段"}] 这种形态）。
+        if (edits.All(e => e is null || string.IsNullOrEmpty(e.OldText)))
+            return DescribeMalformedEdits(edits);
+
         foreach (var edit in edits)
         {
             if (edit is null || string.IsNullOrEmpty(edit.OldText))
             {
-                // 三种成因，分开说清楚，否则模型只会原样重试：
-                // ① 只绑上一半（oldText 空、newText 有值）——字段名拼写不一致（绑定阶段大小写不敏感）；
-                // ② 两个都空——多半是 edits 被写成了别的形状（对象而不是数组、字段名写错）；
-                // ③ 模型确实给了空串（罕见，但要能被识别）。
+                // 混合形态里的个别空元素：可能只绑上一半（oldText 空、newText 有值），
+                // 也可能两个都空（字段名拼写不一致），也可能就是误传了空串。
                 errors.Add(edit is not null && !string.IsNullOrEmpty(edit.NewText)
                     ? "oldText 为空但 newText 有值：本工具要求字段名为 oldText / newText，请检查 edits 里每个元素的 JSON 字段名拼写"
                     : "oldText 与 newText 都为空：本工具要求每个编辑项的 oldText 必须是文件里真实存在的原文片段、newText 是替换后的文本。常见原因是 edits 里每个元素的字段名写错（应为 oldText / newText），或误传了空串；要删除片段时 newText 可以留空，但 oldText 不能为空");
@@ -2286,6 +2290,63 @@ public sealed partial class FileSystemPlugin
 
     /// <summary>空白容错匹配的最少有效字符数：太短的片段（`}`、`return;`）按空白归一后到处命中，不做容错。</summary>
     private const int LooseMatchMinChars = 12;
+
+    /// <summary>
+    /// 报错里回显「本次实际收到」的 edits 时，每个元素最多截到这么多显示列（避免把模型发来的长 newText 原样糊回来）。
+    /// </summary>
+    private const int MalformedEditsEchoWidth = 36;
+
+    /// <summary>
+    /// 整批 edits 都没有 oldText 时（「参数整体退化」形态）的报错：把原因说成「参数残缺、要重新生成」，
+    /// 而不是逐条报「字段名拼写错」——后者只会让模型反复检查拼写、原样重发（会话 20261224-114818 实测 147 次）。
+    /// 旧文案里的「oldText 为空但 newText 有值」「oldText 与 newText 都为空」「oldText / newText」子串保留（E2E 3.183 断言）。
+    /// </summary>
+    private static string DescribeMalformedEdits(List<EditOperation> edits)
+    {
+        var allEmpty = edits.All(e => e is null || (string.IsNullOrEmpty(e.OldText) && string.IsNullOrEmpty(e.NewText)));
+        var detail = allEmpty
+            ? "oldText 与 newText 都为空：每个元素都是空对象 {}。"
+            : "oldText 为空但 newText 有值：每条编辑都缺少 oldText，newText 只是零星片段（很像上一次输出被截尾后的残留）。";
+        var guidance =
+            "这是 edits 参数残缺（本次实际收到：" + FormatReceivedEdits(edits) + "）——不是字段名拼写问题（oldText / newText 字段名本身是对的）。" +
+            "请重新生成完整的 edits 数组：每个元素同时带 oldText（文件里真实存在的原文片段，可先用 read_file 核对）与 newText，不要复用上一次的输出；" +
+            "连续两次仍生成不完整，就直接改用 write_file：先 read_file 读全文，再整篇重写（保留未改部分）。";
+        return "编辑未应用（整批拒绝，文件未修改）:\n- " + detail + guidance;
+    }
+
+    /// <summary>把模型实际传来的 edits 压成一行短回显，如 [{},{"newText":"尾段"}]（最多 4 个元素，每个 newText 按显示宽度截断）。</summary>
+    private static string FormatReceivedEdits(List<EditOperation> edits)
+    {
+        string Quote(string s)
+        {
+            var flat = s.ReplaceLineEndings("\\n");
+            if (TextWidth.Of(flat) > MalformedEditsEchoWidth)
+            {
+                var sb = new StringBuilder();
+                var width = 0;
+                foreach (var ch in flat)
+                {
+                    var w = TextWidth.Of(ch.ToString());
+                    if (width + w > MalformedEditsEchoWidth) break;
+                    sb.Append(ch);
+                    width += w;
+                }
+                flat = sb.Append('…').ToString();
+            }
+            return "\"" + flat + "\"";
+        }
+
+        var shown = edits.Take(4).Select(e =>
+        {
+            if (e is null || (string.IsNullOrEmpty(e.OldText) && string.IsNullOrEmpty(e.NewText))) return "{}";
+            var parts = new List<string>();
+            if (!string.IsNullOrEmpty(e.OldText)) parts.Add("\"oldText\":" + Quote(e.OldText));
+            if (!string.IsNullOrEmpty(e.NewText)) parts.Add("\"newText\":" + Quote(e.NewText));
+            return "{" + string.Join(",", parts) + "}";
+        });
+        var more = edits.Count > 4 ? "… 共 " + edits.Count + " 个元素" : "";
+        return "[" + string.Join(",", shown) + "]" + more;
+    }
 
     /// <summary>
     /// edit_file 的**空白容错**兜底：oldText 与文件原文只差缩进 / 行尾空白 / 行内连续空白时，
@@ -3606,6 +3667,75 @@ public sealed partial class FileSystemPlugin
             + (buildOutputsSkipped ? "，或在 glob 里写出该目录名（如 bin/**）" : "");
     }
 
+    /// <summary>
+    /// glob 零结果的完整说明（纯函数，供测试）：
+    /// ① 只点名**本次遍历中真实遇到并整棵剪掉**的目录类别——树里根本没有 node_modules 时
+    ///    再叫模型传 includeDependencies 只会让它白跑一次（会话 20261226-151148 T4）；
+    /// ② pattern 含 `/` 却零命中时说明匹配基准：按「相对基础目录」和「相对 path 目录」两种
+    ///    路径都试过，避免模型以为 path 已经让 pattern 自动相对化而反复改写（同会话 T1/T4）。
+    /// </summary>
+    internal static string GlobNoMatchNote(string pattern, string? path, bool depsSkipped,
+        bool buildOutputsSkipped, bool sawSkippedDeps, bool sawSkippedBuild, bool complete = true)
+    {
+        var parts = new List<string>();
+        if (depsSkipped && sawSkippedDeps)
+            parts.Add("本次跳过了 node_modules / .nuget / site-packages 等依赖目录；"
+                      + "要找依赖包里的文件请传 includeDependencies=true，或把 path 指到那个依赖目录");
+        if (buildOutputsSkipped && sawSkippedBuild)
+            parts.Add("本次跳过了 bin / obj / dist / build / TestResults 等构建产物目录（按目录名整棵跳过，没有往下遍历）；"
+                      + "要找构建产物请把 path 指到那个目录（如 bin/Release），或在 pattern 里写出该目录名（如 **/bin/**/*.exe）");
+        if (complete && !string.IsNullOrWhiteSpace(pattern) && pattern.Contains('/'))
+        {
+            parts.Add(string.IsNullOrWhiteSpace(path)
+                ? "pattern 含 / 时按「相对基础目录」的路径匹配（如 src/foo/*.cs）；只想按文件名找就写成 **/文件名"
+                : $"pattern 含 / 时已按「相对基础目录」和「相对 path（{path}）」两种路径各试一次；只想按文件名找就写成 **/文件名");
+        }
+        if (parts.Count == 0) return "";
+        return (complete ? "未命中：" : "") + string.Join("；", parts) + "。";
+    }
+
+    /// <summary>
+    /// pattern 首段是**字面目录名**（不含通配符）且该子目录真实存在时，把扫描起点收窄到那个目录。
+    /// 不做这一步的话，<c>system.io.ports/**/*.nuspec</c> 在 <c>~/.nuget/packages</c>（几万个包目录）
+    /// 上会先从根扫起，还没走到目标目录就撞上扫描上限被中止（会话 20261226-151148 T1）。
+    /// 匹配仍按「相对基础目录 / 相对 path 目录」的完整路径算，所以结果形态不变。
+    /// </summary>
+    internal static string NarrowGlobRoot(string root, string? pattern)
+    {
+        if (string.IsNullOrWhiteSpace(pattern)) return root;
+        var p = pattern.Replace('\\', '/').TrimStart('/');
+        if (!p.Contains('/')) return root;
+        var first = p.Split('/')[0];
+        if (first.Length == 0 || first.Contains('*') || first.Contains('?') || first is "." or "..") return root;
+        // 不可忽略目录（.git/.svn/.vs/.idea/.agent-tmp）照旧被剪枝：不能靠收窄把起点直接塞进去绕过剪枝。
+        if (IgnoredDirNames.Contains(first)) return root;
+        try
+        {
+            var candidate = Path.Combine(root, first);
+            return Directory.Exists(candidate) ? candidate : root;
+        }
+        catch
+        {
+            return root;
+        }
+    }
+
+    /// <summary>
+    /// 遍历途中「确实遇到并整棵剪掉」的目录计数，用来决定零结果说明里点不点名某类目录。
+    /// 迭代器方法不能带 out 参数，所以用一个可变计数器经回调累积。
+    /// </summary>
+    private sealed class SkipCounts
+    {
+        public int Deps;
+        public int Build;
+
+        public void Record(string prunedDirName)
+        {
+            if (DependencyDirNames.Contains(prunedDirName)) Deps++;
+            else if (BuildOutputDirNames.Contains(prunedDirName)) Build++;
+        }
+    }
+
 
     /// <summary>grep 单文件大小上限：更大的文件通常是数据/日志，不是要搜的源码。</summary>
     private const long GrepMaxFileBytes = 2 * 1024 * 1024;
@@ -3623,7 +3753,7 @@ public sealed partial class FileSystemPlugin
     /// 把「结果不全」写进返回值，否则模型会以为「搜遍了都没有」。
     /// </summary>
     private static IEnumerable<string> EnumerateFilesPruned(string root, bool includeDependencies = false,
-        ScanBudget? budget = null, bool includeBuildOutputs = false)
+        ScanBudget? budget = null, bool includeBuildOutputs = false, Action<string>? onPruned = null)
     {
         var stack = new Stack<string>();
         stack.Push(root);
@@ -3654,7 +3784,10 @@ public sealed partial class FileSystemPlugin
                 var allowedIgnored = (includeDependencies && DependencyDirNames.Contains(name))
                                      || (includeBuildOutputs && BuildOutputDirNames.Contains(name));
                 if (IgnoredDirNames.Contains(name) && !allowedIgnored)
+                {
+                    onPruned?.Invoke(name);
                     continue;
+                }
                 FileAttributes attrs;
                 try { attrs = File.GetAttributes(sub); }
                 catch { continue; }
@@ -4248,6 +4381,7 @@ public sealed partial class FileSystemPlugin
     [ToolContract("按正则搜索文件内容",
         "定位某个标识符/字段/字符串在哪些文件里出现时，先用 grep（可加 glob 限定类型），不要逐个 read_file 翻；只想看哪些文件命中就设 outputMode=files。",
         "path 也可以直接指向单个文件——只想在某个文件里找内容时传它，不要再为此改用 read_file 逐行翻。",
+        "glob 按相对基础目录的路径匹配；传了 path 目录时，相对该目录的写法也同样认。",
         "需要看上下文时设 context=2~3，不要为了一处匹配去 read_file 整篇。",
         "结果已达上限时缩小 path 或加 glob 过滤，不要重复执行同一模式。",
         Quiet = true,
@@ -4323,14 +4457,15 @@ public sealed partial class FileSystemPlugin
         // 构建产物同理：glob 写出 bin/** 或 path 落在 bin 里时放行（会话 20261224-114818）。
         var withDeps = !ShouldPruneIgnoredDirs(pattern: glob, path: path);
         var withBuild = AllowsBuildOutputs(glob, path);
+        var skipCounts = new SkipCounts();
         IEnumerable<string> candidates = singleFile is not null
             ? [singleFile]
-            : EnumerateFilesPruned(target.Root, withDeps, budget, withBuild);
+            : EnumerateFilesPruned(target.Root, withDeps, budget, withBuild, skipCounts.Record);
         foreach (var file in candidates)
         {
             // 统一用 / 作为分隔符（与模型给出的模式一致，也不受 Windows \ 转义困扰）
             var rel = Path.GetRelativePath(_basePath, file).Replace('\\', '/');
-            if (singleFile is null && !GlobMatch(glob, rel))
+            if (singleFile is null && !GlobMatchesUnderPath(glob, rel, file, target.Root, path))
                 continue;
 
             string text;
@@ -4449,10 +4584,12 @@ public sealed partial class FileSystemPlugin
         }
 
         // 零结果且搜的是整个基础目录时，补一句「哪些目录没参与搜索」——与 glob 的 note 同一口径，
-        // 且只点名本次**真正跳过**的那一类（见 GrepSkippedDirNote）。
+        // 且只点名本次**真正遇到并跳过**的那一类（与 GlobNoMatchNote 同理：树里根本没有
+        // node_modules 时再叫模型传 includeDependencies 只会让它白跑一次，会话 20261226-151148 T4）。
         // 只在 path 省略时给：模型明确指了 src/ 还没搜到，那就与依赖目录无关，多说一句只是噪音。
         var countNote = string.IsNullOrWhiteSpace(path)
-            ? GrepSkippedDirNote(depsSkipped: !withDeps, buildOutputsSkipped: !withBuild)
+            ? GrepSkippedDirNote(depsSkipped: !withDeps && skipCounts.Deps > 0,
+                buildOutputsSkipped: !withBuild && skipCounts.Build > 0)
             : "";
 
         // 被跳过的文件必须**说出来**，否则「已搜索 0 个文件」只能被读成「这里没有文件」——
@@ -4579,6 +4716,7 @@ public sealed partial class FileSystemPlugin
         "按名字找文件用 glob（如 **/*.csproj），不要用 list_files 逐层翻目录。",
         "只需确认某个已知文件是否符合命名时，path 可以直接传那个文件，不必扫描整个目录。",
         "默认跳过 node_modules / .nuget / site-packages 等依赖目录；要找依赖包里的文件（如 **/rea-agents/package.json）必须传 includeDependencies=true，或把 path 指到那个依赖目录。",
+        "pattern 按相对基础目录的路径匹配；传了 path 目录时，相对该目录的写法（如 path=\"App\"、pattern=\"bin/**/*.exe\"）也同样认。",
         Quiet = true,
         Parallel = true)]
     [Description("按通配符查找文件路径，返回相对路径列表。支持 **（任意层目录）、*（文件名片段）、?（单个字符），如 **/*.csproj、src/**/*.ts。path 可以指向目录（递归查找）或单个文件（只判断它是否匹配）。按名字找文件时用它，不要用 list_files 逐层翻目录。默认跳过 node_modules、.nuget、site-packages 等依赖目录以控制耗时；要连依赖目录一起搜（找某个包的入口/清单）时传 includeDependencies=true。")]
@@ -4612,13 +4750,17 @@ public sealed partial class FileSystemPlugin
         var budget = target.File is not null
             ? null
             : budgetOverride ?? new ScanBudget();
+        // pattern 首段是字面目录名时把扫描起点收窄到那个子目录：否则在大目录（如 ~/.nuget/packages，
+        // 几万个包）上会先从根扫起，还没走进目标目录就撞上扫描上限（会话 20261226-151148 T1）。
+        var scanRoot = target.File is not null ? target.Root : NarrowGlobRoot(target.Root, pattern);
+        var skipCounts = new SkipCounts();
         IEnumerable<string> candidates = target.File is not null
             ? [target.File]
-            : EnumerateFilesPruned(target.Root, withDeps, budget, withBuild);
+            : EnumerateFilesPruned(scanRoot, withDeps, budget, withBuild, skipCounts.Record);
         foreach (var file in candidates)
         {
             var rel = Path.GetRelativePath(_basePath, file).Replace('\\', '/');
-            if (GlobMatch(pattern, rel))
+            if (GlobMatchesUnderPath(pattern, rel, file, target.Root, path))
                 files.Add(rel);
         }
 
@@ -4633,16 +4775,16 @@ public sealed partial class FileSystemPlugin
             ["truncated"] = truncated,
             ["files"] = new JsonArray(files.Select(f => JsonValue.Create(f)!).ToArray()),
         };
-        // 零结果且确实剪过依赖目录/构建产物时，把「为什么是 0」直接说出来。
-        // 实测会话 20261116-001706 里模型连着两次 glob 返回 0、以为包不存在，实际上它在
-        // node_modules 下——这条说明让模型同一轮就能自己纠正，不必再猜第三种写法。
-        // 实测会话 20261224-114818：找 bin/Release 下的 exe 返回 0，旧文案只说「跳过了依赖目录」，
-        // 模型改传 includeDependencies 再去试（还要再错一回）；现在按实际跳过的类别分开说。
+        // 零结果时把「为什么是 0」直接说出来：只点名本次真正遇到并剪掉的目录类别
+        // （见 GlobNoMatchNote），并说明 pattern 的匹配基准（会话 20261226-151148 T1/T4：
+        // path=X 时模型写了相对 X 的 pattern 却期望按基础目录匹配，两次白扫）。
         if (files.Count == 0)
         {
-            var skippedNote = GlobSkippedDirNote(depsSkipped: !withDeps, buildOutputsSkipped: !withBuild);
-            if (skippedNote.Length > 0)
-                obj["note"] = skippedNote;
+            var noMatchNote = GlobNoMatchNote(pattern, path, depsSkipped: !withDeps, buildOutputsSkipped: !withBuild,
+                sawSkippedDeps: skipCounts.Deps > 0, sawSkippedBuild: skipCounts.Build > 0,
+                complete: budget is not { Stopped: true });
+            if (noMatchNote.Length > 0)
+                obj["note"] = noMatchNote;
         }
         // 扫描被上限中止：结果可能不全，必须说出来（否则「没命中」被读成「全盘都没有」）。
         if (budget is { Stopped: true } stoppedGlob)
@@ -4657,6 +4799,24 @@ public sealed partial class FileSystemPlugin
             Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
             WriteIndented = true,
         });
+    }
+
+    /// <summary>
+    /// glob / grep 的 glob 参数匹配：先按「相对基础目录」的路径匹配（既有语义）；
+    /// path 指向目录时再按「相对 target.Root 的路径」试一次——模型常把 path 与 pattern
+    /// 写成相对关系（path="AsdaE3Rs485Tool"、pattern="bin/**/*.exe"），两种写法都认，
+    /// 向后兼容（3.256 / 3.394 的既有命中断言不变）。
+    /// </summary>
+    private static bool GlobMatchesUnderPath(string pattern, string relToBase, string file, string root, string? path)
+    {
+        if (GlobMatch(pattern, relToBase))
+            return true;
+        if (string.IsNullOrWhiteSpace(path))
+            return false;
+        string relToRoot;
+        try { relToRoot = Path.GetRelativePath(root, file).Replace('\\', '/'); }
+        catch { return false; }
+        return relToRoot != relToBase && GlobMatch(pattern, relToRoot);
     }
 
     /// <summary>repo_overview 的扫描文件数上限：防止在超大目录上耗时失控。</summary>
@@ -5716,6 +5876,7 @@ public sealed partial class FileSystemPlugin
     [ToolContract("跨文件批量替换（默认只预览）",
         "重命名字段、统一改一段文案时才用；默认 dryRun=true 只返回预览，确认无误后再传 dryRun=false 落盘。",
         "单文件精确改动仍用 edit_file；不要用它改二进制、配置密钥或做大范围重构。默认跳过日志/临时文件（.log/.tmp/.lock/.bak 等），真要改就在 glob 里点名扩展名。",
+        "glob 按相对基础目录的路径匹配；传了 path 目录时，相对该目录的写法也同样认。",
         Parallel = false)]
     [Description("在多个文件中批量替换文本。默认 dryRun=true 只预览（列出命中文件与处数、前几处上下文），不会修改任何文件；确认范围正确后再调用并传 dryRun=false 写入。默认按字面量匹配（regex=true 才按正则），保持每个文件的原编码，写入前按审批模式确认，写入后可用 /undo 撤销。日志/临时/锁/备份类文件（.log/.tmp/.lock/.bak 等）默认跳过并在回执里说明；确实要改就用 glob 指定扩展名（如 *.log）或把 path 指向那个文件。")]
     public string ReplaceInFiles(
@@ -5789,7 +5950,7 @@ public sealed partial class FileSystemPlugin
             }
 
             var rel = Path.GetRelativePath(_basePath, file).Replace('\\', '/');
-            if (!GlobMatch(glob, rel))
+            if (!GlobMatchesUnderPath(glob, rel, file, root, path))
                 continue;
 
             // 日志/临时文件默认不参与批量替换：它们多半只是「恰好含这个关键字」，

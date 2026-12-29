@@ -311,6 +311,10 @@ public sealed partial class AgentService
         // 同时快照「按模型」累计，轮末取差分写进会话文件（/usage 跨会话统计用）。
         var usageStart = _chat.Usage.Total;
         var usageByModelStart = _chat.Usage.ByModel;
+        // 本轮 usage 是否已落盘：正常收尾 / StopTurn / 空回复各有一次 PersistTurnUsage，
+        // 中断或异常路径（catch）没有走到那些分支——由 EndTurn 的中断出口补记一次，
+        // 用这个闩锁保证「一轮只写一次」。
+        var turnUsagePersisted = false;
         // 提醒命中的轮首基线（同一套差分口径，轮末在 finally 里落盘）。
         SnapshotNudgeHits();
         LastTurnUsage = TokenUsage.Zero;
@@ -361,7 +365,7 @@ public sealed partial class AgentService
         // 防止模型跨回合"延续旧任务"、上下文无限膨胀（参考 Claude Code compact_boundary）。
         // 压缩自身会打印「开始 + 动态计时 + 完成/失败」，这里不再补一行。
         if (_settings.MaxContextTokens > 0)
-            await CompactHistoryAsync(ct);
+            await CompactHistoryAsync(ct, recordTurn: _turnCounter + 1, recordStep: 0);
 
         // [userPromptSubmit 钩子] 提交前跑（可阻断）：非零退出 → 本轮不发送、用户输入不入历史。
         // 后台任务完成通知与 goal 自动续轮都是系统消息，不是用户提交——不经过用户钩子
@@ -399,15 +403,22 @@ public sealed partial class AgentService
         _sessions.AppendTurnStart(turn, CurrentModel);
         Events.Publish(new TurnStartedEvent(turn, CurrentModel));
         var turnEnded = false;
-        void EndTurn(string outcome, int replyChars)
+        void EndTurn(string outcome, int replyChars, bool interrupted = false)
         {
             if (turnEnded) return;
             turnEnded = true;
+            // 中断/异常路径不会走到任何 PersistTurnUsage 调用点（那些只在正常收尾/空回复/StopTurn 里）：
+            // 在这里补记一次，至少让本轮已发生的模型请求用量落盘；正常路径已记过则跳过（闩锁）。
+            if (!turnUsagePersisted)
+            {
+                turnUsagePersisted = true;
+                PersistTurnUsage(usageByModelStart);
+            }
             EmitWorkspaceChanges(turn, changeMark);
             // 跨项目索引随轮更新（而不只在退出时写）：进程被强杀/Ctrl+C 连按两下也不会漏掉这一轮的成果。
             // 写的是坐标卡（约 1KB），失败只记诊断日志，不影响本轮结果。
             RecordProjectIndex();
-            _sessions.AppendTurnEnd(turn, outcome, replyChars, _stepCounter);
+            _sessions.AppendTurnEnd(turn, outcome, replyChars, _stepCounter, interrupted);
             Events.Publish(new TurnFinishedEvent(turn, outcome, replyChars, _stepCounter));
             // 本轮启动、到现在仍在跑的后台命令：轮末提醒一次（不杀进程，只把 PID/命令/停法交给模型）。
             if (BackgroundCommandRegistry.StillRunningNotice(BackgroundCommandRegistry.Shared.List(), turnStart) is { } stillRunning)
@@ -426,6 +437,7 @@ public sealed partial class AgentService
             const string reply =
                 "（本轮已按你的选择停下，没有继续执行任何操作。请直接说出你的想法，我按你说的来。）";
             EndStep(stepNo, toolCalls);
+            turnUsagePersisted = true;
             PersistTurnUsage(usageStart);
             PublishNotice(AgentNoticeLevel.Warning, StopSignal.ConsoleLine);
             _history.Add(new ChatMessageContent(AuthorRole.Assistant, reply));
@@ -641,6 +653,15 @@ public sealed partial class AgentService
         var budgetExhaustedNotified = false;
         // 交付前的真实性闸门一轮只拦一次：被拦后模型若仍坚持同样说法，就按它说的交付，不无限打回。
         var deliveryChecked = false;
+        // 交付验证闸门的本轮状态（见 DeliveryVerification）：
+        //   • batchAnyProjectWrite：本轮是否成功写过项目文件（临时目录里的脚手架不算）；
+        //   • verifiedThisTurn / testPassedThisTurn：本轮是否有过成功的构建/测试、成功的**测试**；
+        //   • staleWrites 同时承担「成功验证之后又写了文件」的判定（与 verify_stale 共用同一口径）；
+        //   • bugFixTurn：用户原话是不是「修 bug / 排查」类任务 → 修完必须跑测试。
+        var batchAnyProjectWrite = false;
+        var verifiedThisTurn = false;
+        var testPassedThisTurn = false;
+        var bugFixTurn = !isInjected && DeliveryVerification.LooksLikeBugFix(userInput);
         // 标记「忙」：此刻起后台任务完成走队列注入，而不是唤醒输入循环（避免并发开轮）。
         // finally 里必须复位并冲刷队列——早期 return / 异常都不能把通知永远卡在队列里。
         Interlocked.Exchange(ref _inTurn, 1);
@@ -666,9 +687,12 @@ public sealed partial class AgentService
                 // 每次模型请求前按当前状态重算工具集：上一轮为收尾/侦察临时收紧的
                 // 「只写文件」绝不能泄漏到下一轮，否则模型会在看不了代码的情况下一直打转。
                 // 唯一需要跨轮保持的是构建/测试预算用尽（一旦用完，本轮不再恢复）。
+                // edit_file 参数残缺达阈值后（ToolFailureGuard.NoEdit）从工具集里临时剔除：
+                // 同一残缺形态换参数重试 147 次只成功 1 次的会话里，收回工具比再劝一遍有效。
+                var noEditNow = _failureGuard.NoEdit;
                 settings.ToolChoice = verifyBudgetNotified
-                    ? BuildToolChoice(excludeVerification: true)
-                    : BuildToolChoice();
+                    ? BuildToolChoice(excludeVerification: true, noEdit: noEditNow)
+                    : BuildToolChoice(noEdit: noEditNow);
 
                 // 这个目录真的验证得了吗：落盘轮与强制验证轮都先问它。
                 // 验证类工具在非构建项目里一个都跑不起来，开一轮空表只会白烧一次请求，计数还不会清零。
@@ -711,7 +735,7 @@ public sealed partial class AgentService
                         $"! 构建/测试步数 {verifySteps}/{maxVerifySteps} 已用完，本轮不再允许调用 run_build / run_tests / run_lint");
                     settings = new ChatRequestOptions
                     {
-                        ToolChoice = BuildToolChoice(excludeVerification: true),
+                        ToolChoice = BuildToolChoice(excludeVerification: true, noEdit: noEditNow),
                         Tools = _tools,
                         Temperature = _settings.Temperature,
                         MaxTokens = _settings.MaxTokens,
@@ -853,7 +877,7 @@ public sealed partial class AgentService
                         var contentChars = result.Content?.Length ?? 0;
                         var toolCallCount = result.Items.OfType<FunctionCallContent>().Count();
                         _sessions.AppendAttempt(turn, step, attemptNo, "ok", thinkSw.ElapsedMilliseconds,
-                            contentChars, toolCallCount);
+                            contentChars, toolCallCount, finishReason: callFinishReason);
                         Events.Publish(new ModelRequestFinishedEvent(turn, step, attemptNo, "ok",
                             thinkSw.ElapsedMilliseconds, contentChars, toolCallCount));
                         return result;
@@ -980,8 +1004,13 @@ public sealed partial class AgentService
                 var truncation = OutputTruncation.Decide(
                     callFinishReason, calls.Count > 0, truncationContinuations, interrupted: interrupted);
                 if (truncation == TruncationAction.WarnToolArgs)
-                    PublishNotice(AgentNoticeLevel.Warning,
-                        OutputTruncation.ToolArgsNotice(callFinishReason, interrupted));
+                {
+                    var truncNotice = OutputTruncation.ToolArgsNotice(callFinishReason, interrupted);
+                    PublishNotice(AgentNoticeLevel.Warning, truncNotice);
+                    // 落盘：只靠终端提示事后复盘时看不到「当时已经警告过参数残缺」，
+                    // 续聊/导出也不该把它当对话内容（role:notice 在 MetadataRoles 里）。
+                    _sessions.AppendNotice(turn, step, "warning", truncNotice);
+                }
 
                 if (calls.Count == 0)
                 {
@@ -998,6 +1027,7 @@ public sealed partial class AgentService
                             _history.Add(new ChatMessageContent(AuthorRole.Assistant, reply));
                             _sessions.AppendAssistant(reply);
                             Events.Publish(new AssistantMessageEvent(reply, Partial: false));
+                            turnUsagePersisted = true;
                             PersistTurnUsage(usageByModelStart);
                             EndStep(step, 0);
                             EndTurn("ok", reply.Length);
@@ -1045,6 +1075,10 @@ public sealed partial class AgentService
                     // 然后把 90 行 C# 贴进正文、把接口实现与数据库迁移甩给用户——交付物根本编译不过。
                     // 还有余量就打回一次：用真实剩余步数要求它继续用工具落盘，不要把成品代码贴进聊天。
                     // 放在 assembledReply 拼接之后，打回时带的是完整正文；打回后清空，避免下一轮重复拼接。
+                    // 交付验证闸门（见 DeliveryVerification）：上一道只管「交付形态」（伪造预算耗尽 / 贴码未落盘），
+                    // 这一道管「改完有没有验证」——本轮改过项目文件却没成功跑过构建/测试、验证后又改、
+                    // 修 bug 类任务没跑测试、清单陈旧未更新时，拦一次收尾，让模型把工具循环再走一轮
+                    // （VerifyReminder / VerifyStaleness 只在工具批之后注入，模型直接给最终文本时它们根本读不到）。
                     if (!deliveryChecked
                         && DeliveryCheck.NeedsRetry(reply, budgetExhaustedNotified, toolSteps, maxToolSteps) is { } delivery)
                     {
@@ -1055,6 +1089,37 @@ public sealed partial class AgentService
                             PublishNotice(AgentNoticeLevel.Warning, delivery.ConsoleLine);
                             _history.Add(new ChatMessageContent(AuthorRole.Assistant, reply));
                             _history.Add(InjectedUserMessage(delivery.Prompt));
+                            assembledReply.Clear();
+                            EndStep(step, 0);
+                            continue;
+                        }
+                    }
+
+                    // 交付验证闸门（见 DeliveryVerification）：上一道只管「交付形态」（伪造预算耗尽 / 贴码未落盘），
+                    // 这一道管「改完有没有验证」——本轮改过项目文件却没成功跑过构建/测试、验证后又改、
+                    // 修 bug 类任务没跑测试、清单陈旧未更新时，拦一次收尾，让模型把工具循环再走一轮
+                    // （VerifyReminder / VerifyStaleness 只在工具批之后注入，模型直接给最终文本时它们根本读不到）。
+                    // 闩锁与上一道共用（一轮只拦一次）；条件先算再判开关——开关只管「发不发」，判定没有副作用。
+                    if (DeliveryCheck.NeedsRetry(reply, budgetExhaustedNotified, toolSteps, maxToolSteps) is null
+                        && DeliveryVerification.NeedsRetry(reply, budgetExhaustedNotified, toolSteps, maxToolSteps,
+                            new DeliveryVerification.DeliveryState(
+                                ProjectWrites: batchAnyProjectWrite,
+                                WroteAfterSuccess: staleWrites > 0,
+                                VerifiedThisTurn: verifiedThisTurn,
+                                TestPassedThisTurn: testPassedThisTurn,
+                                CanVerify: canVerify,
+                                VerifyBudgetExhausted: verifyBudgetNotified,
+                                BugFixTask: bugFixTurn,
+                                TodoUnfinished: StatusQueryNudge.UnfinishedCount(Todos?.Items),
+                                TodoStale: stepsSinceTodoUpdate >= TodoNudge.StaleStepThreshold),
+                            alreadyChecked: deliveryChecked) is { } deliveryVerify)
+                    {
+                        deliveryChecked = true;
+                        if (NudgeGate.Fire("delivery_verify", true))
+                        {
+                            PublishNotice(AgentNoticeLevel.Warning, deliveryVerify.ConsoleLine);
+                            _history.Add(new ChatMessageContent(AuthorRole.Assistant, reply));
+                            _history.Add(InjectedUserMessage(deliveryVerify.Prompt));
                             assembledReply.Clear();
                             EndStep(step, 0);
                             continue;
@@ -1089,6 +1154,7 @@ public sealed partial class AgentService
                     _history.Add(new ChatMessageContent(AuthorRole.Assistant, reply));
                     _sessions.AppendAssistant(reply);
                     Events.Publish(new AssistantMessageEvent(reply, Partial: false));
+                    turnUsagePersisted = true;
                     PersistTurnUsage(usageByModelStart);
 
                     // [stop 钩子] 一轮回复结束（只观察）：输出作为提示打印，不改变结果。
@@ -1224,9 +1290,10 @@ public sealed partial class AgentService
                     // 成功与否只认 ToolFailure.Judge 的结论（与终端的 ✘ / isError 同一套规则），
                     // 不让「验证是否通过」再各自解析一遍结果文本。
                     var resultText = toolResults[i].Result?.ToString();
+                    var resolvedCommand = VerifyStaleness.ResolveCommand(calls[i].FunctionName, calls[i].Arguments);
                     var verdict = VerifyStaleness.Classify(
                         calls[i].FunctionName,
-                        VerifyStaleness.ResolveCommand(calls[i].FunctionName, calls[i].Arguments),
+                        resolvedCommand,
                         ToolFailure.Judge(calls[i], resultText),
                         // 「未产生变化」的写入不算改过文件（文件一个字节都没动）
                         resultText);
@@ -1240,9 +1307,14 @@ public sealed partial class AgentService
                         verdict = VerificationVerdict.None;
 
                     staleWrites = VerifyStaleness.Advance(staleWrites, verdict);
+                    if (verdict == VerificationVerdict.Write)
+                        batchAnyProjectWrite = true;
                     if (verdict == VerificationVerdict.Verified)
                     {
                         batchVerified = true;
+                        verifiedThisTurn = true;
+                        if (VerifyStaleness.IsTestVerification(calls[i].FunctionName, resolvedCommand))
+                            testPassedThisTurn = true;
                         staleNudged = false;
                     }
                     else if (verdict == VerificationVerdict.Write)
@@ -1479,13 +1551,21 @@ public sealed partial class AgentService
                     }
                 }
 
-                if (IntentNudge.HintFor(plannedThisTurn, writesWithoutPlan, intentNudged) is { } planHint)
+                // 已有程序记录的计划（【执行计划（程序记录）】，压缩/续聊都不丢）时换一条提醒：
+                // 不再催「补一次 show_intent」（那样只会换来一份重复的意图树，实测会话 20261224-114818 turn 6），
+                // 而是「计划已展示，按既有计划继续」。命中后同样置 `plannedThisTurn = true`——
+                // 否则后面的 `intent_long` / `intent_recon` 还会继续把「本轮没展示计划」重复催一遍。
+                var hasExistingPlan = Decisions.CurrentPlan is not null;
+                if (IntentNudge.HintFor(plannedThisTurn, writesWithoutPlan, intentNudged, hasExistingPlan) is { } planHint)
                 {
                     intentNudged = true;
-                    if (NudgeGate.Fire("intent", true))
+                    if (hasExistingPlan) plannedThisTurn = true;
+                    if (NudgeGate.Fire(hasExistingPlan ? "intent_plan_exists" : "intent", true))
                     {
                         _history.Add(ReminderMessage(planHint));
-                        PublishNotice(AgentNoticeLevel.Warning, IntentNudge.ConsoleLine());
+                        PublishNotice(AgentNoticeLevel.Warning, hasExistingPlan
+                            ? IntentNudge.ExistingPlanConsoleLine()
+                            : IntentNudge.ConsoleLine());
                         writesWithoutPlan = 0;
                     }
                 }
@@ -1557,11 +1637,13 @@ public sealed partial class AgentService
                 // 「当前步骤」已经停在旧状态，用户看到的进度和实际动作脱节。上一条提醒只管「还没建清单」，
                 // 建好之后整轮沉默，于是这条停滞可以一直持续到下一次用户插话。
                 //
-                // 计的是**全部工具步数**（读文件、跑构建同样让面板离实际进度更远），
+                // 计的是**步数**（每批 +1，与 ReconBudget.Advance / toolSteps 同口径）——读文件、跑构建
+                // 同样让面板离实际进度更远；此前按本批 calls.Count 累加，并行批次 3–4 个调用一批，
+                // 两步就到 8，与「连续 8 步没更新」的口径不符（实测会话 20261224-114818 的 todo_stale）。
                 // 而 todo_write 本批出现即清零——那一步刚把清单刷到最新，没必要立刻再催一次。
                 // 写过清单 = 开一个新的「陈旧片段」：计数与闩锁一起清，长任务里第二次滞后还能再提醒一次。
                 if (batchTodoWritten) { stepsSinceTodoUpdate = 0; todoStaleNudged = false; }
-                else stepsSinceTodoUpdate += calls.Count;
+                else stepsSinceTodoUpdate += 1;
                 var todoItems = Todos?.Items;
                 var todoHasList = todoItems is { Count: > 0 };
                 var todoHasInProgress = todoItems?.Any(t => TodoPlugin.NormalizeStatus(t.Status) == "in_progress") == true;
@@ -1652,7 +1734,9 @@ public sealed partial class AgentService
         }
         catch (OperationCanceledException)
         {
-            EndTurn("cancelled", 0);
+            // 用户中断：仍落一条 turn/end（interrupted:true），让 usage / 提醒巡检 / 续聊标注不丢；
+            // 被中断的轮次在续聊时仍按「未完成」提示（见 SessionTimeline.DetectUnfinishedTurn）。
+            EndTurn("cancelled", 0, interrupted: true);
             throw;
         }
         catch
@@ -1772,23 +1856,33 @@ public sealed partial class AgentService
         // 用户反馈「行距加大没生效」正是这个场景（会话 20261111-201859 一轮 118 步）。
         OutputRhythm.Begin(BlockKind.Tool, separateSame: true);
         var names = calls.Select(c => c.FunctionName).ToList();
-        foreach (var group in PartitionToolCalls(names))
+        // 一次模型请求里的多个 todo_write / todo_mark 串行执行时，合并成批末一次落盘/广播：
+        // 否则 5 个 todo_mark 会写出 5 条 role=todo 会话行、触发 5 次清单面板重绘（会话 20261226-151148 T1 S39）。
+        Todos?.BeginBatch();
+        try
         {
-            ct.ThrowIfCancellationRequested();
-
-            // 同一批里前一个工具已经被叫停（例如 clarify 与 write_file 一起被请求）：
-            // 后面的调用一律不执行，但必须补齐占位结果——缺 tool_result 会让历史配对断开。
-            if (StopSignal.IsRequested)
+            foreach (var group in PartitionToolCalls(names))
             {
-                foreach (var index in group)
-                    SkipToolCall(calls[index]);
-                continue;
-            }
+                ct.ThrowIfCancellationRequested();
 
-            if (group.Count == 1)
-                await ExecuteToolCallAsync(calls[group[0]], ct, offered);
-            else
-                await ExecuteParallelBatchAsync([.. group.Select(i => calls[i])], ct, offered);
+                // 同一批里前一个工具已经被叫停（例如 clarify 与 write_file 一起被请求）：
+                // 后面的调用一律不执行，但必须补齐占位结果——缺 tool_result 会让历史配对断开。
+                if (StopSignal.IsRequested)
+                {
+                    foreach (var index in group)
+                        SkipToolCall(calls[index]);
+                    continue;
+                }
+
+                if (group.Count == 1)
+                    await ExecuteToolCallAsync(calls[group[0]], ct, offered);
+                else
+                    await ExecuteParallelBatchAsync([.. group.Select(i => calls[i])], ct, offered);
+            }
+        }
+        finally
+        {
+            Todos?.EndBatch();
         }
     }
 
@@ -2169,7 +2263,7 @@ public sealed partial class AgentService
         // 本轮工具集核对：请求里没下发这个函数（为收尾/侦察/验证临时收紧过工具集）→ 不执行。
         // 排在权限之后：被用户或策略永久禁用的工具该报「已拦截」，报成「本轮未开放」
         // 会让模型以为下一轮就能用，白白重试。
-        if (ToolOfferGuard.Denial(call.FunctionName, offered) is { } notOffered)
+        if (ToolOfferGuard.Denial(call.FunctionName, offered, _failureGuard.NoEdit) is { } notOffered)
         {
             MarkToolError(call);
             PersistToolResult(call, notOffered, isError: true);
@@ -2201,13 +2295,17 @@ public sealed partial class AgentService
 
         // 重复失败护栏：同一个调用（工具 + 参数完全相同）已经失败到上限 → 不再执行。
         // 放在钩子之后：hooks 是审计通道，被拦下的调用也让它看到一次（与权限拦截的处理一致）。
-        if (_failureGuard.BlockReason(call) is { } blocked)
+        // 同类失败（工具 + 错误类别）到阈值时也在这里拦，终止行要报清是哪一种原因。
+        if (_failureGuard.BlockDecision(call) is { } decision)
         {
+            var blocked = decision.Reason;
             MarkToolError(call);
             PersistToolResult(call, blocked, isError: true);
             RecordTurnTool(call, blocked, failed: true);
             NudgeGate.Hit("tool_repeat");   // 安全类：只计命中，没有开关
-            Console.WriteLine(CommandOutput.Warning($"重复失败拦截 {callLabel}{targetText}：同一个调用已连续失败 {ToolFailureGuard.BlockAtIdenticalFailures} 次，本次未执行"));
+            Console.WriteLine(CommandOutput.Warning(decision.IsCategoryBlock
+                ? $"重复失败拦截 {callLabel}{targetText}：同类失败已累计 {decision.Count} 次，本次未执行"
+                : $"重复失败拦截 {callLabel}{targetText}：同一个调用已连续失败 {ToolFailureGuard.BlockAtIdenticalFailures} 次，本次未执行"));
             return;
         }
 
@@ -2566,7 +2664,7 @@ public sealed partial class AgentService
             }
 
             // 与串行路径同一条闸门、同一个先后次序（权限在前）：这一轮没下发的函数不执行
-            if (ToolOfferGuard.Denial(call.FunctionName, offered) is { } notOffered)
+            if (ToolOfferGuard.Denial(call.FunctionName, offered, _failureGuard.NoEdit) is { } notOffered)
             {
                 MarkToolError(call);
                 RecordTurnTool(call, notOffered, failed: true);
@@ -2601,8 +2699,9 @@ public sealed partial class AgentService
             }
 
             // 重复失败护栏（与串行路径同规则）：同一签名已失败到上限就不再执行
-            if (_failureGuard.BlockReason(call) is { } blocked)
+            if (_failureGuard.BlockDecision(call) is { } decision)
             {
+                var blocked = decision.Reason;
                 MarkToolError(call);
                 RecordTurnTool(call, blocked, failed: true);
                 outcomes[i] = outcomes[i] with
@@ -2612,7 +2711,9 @@ public sealed partial class AgentService
                     AlreadyReported = true,
                 };
                 NudgeGate.Hit("tool_repeat");   // 安全类：只计命中，没有开关
-                Console.WriteLine(CommandOutput.Warning($"重复失败拦截 {label}{targetText}：同一个调用已连续失败 {ToolFailureGuard.BlockAtIdenticalFailures} 次，本次未执行"));
+                Console.WriteLine(CommandOutput.Warning(decision.IsCategoryBlock
+                    ? $"重复失败拦截 {label}{targetText}：同类失败已累计 {decision.Count} 次，本次未执行"
+                    : $"重复失败拦截 {label}{targetText}：同一个调用已连续失败 {ToolFailureGuard.BlockAtIdenticalFailures} 次，本次未执行"));
                 continue;
             }
 
@@ -3106,17 +3207,17 @@ public sealed partial class AgentService
     /// </summary>
     private ToolChoice BuildToolChoice(
         bool excludeVerification = false, bool writeOnly = false, bool verifyOnly = false,
-        bool noRecon = false)
+        bool noRecon = false, bool noEdit = false)
     {
         // 无策略限制、也不需要收紧工具集：直接用默认 Auto（全部工具）。
-        if (!ToolPolicy.IsRestricted && !excludeVerification && !writeOnly && !verifyOnly && !noRecon)
+        if (!ToolPolicy.IsRestricted && !excludeVerification && !writeOnly && !verifyOnly && !noRecon && !noEdit)
             return ToolChoice.Auto();
 
         // 过滤规则抽在 ToolTightening 里：TightenedChoice 要按收紧后的**真实结果**判断是否空表，
         // E2E 也要能断言同一份规则（在测试里另抄一遍 Where 链，迟早与实现漂移）。
         var allowed = ToolTightening.Filter(
             _tools.Plugins.SelectMany(p => p), ToolPolicy,
-            excludeVerification, writeOnly, verifyOnly, noRecon);
+            excludeVerification, writeOnly, verifyOnly, noRecon, noEdit);
 
         // 一个工具都不允许：只发占位工具 + none。旧写法 ToolChoice.None() 不带函数列表时
         // 会解析成**整个工具表**（几十个 Schema），等于白占输入预算还自相矛盾。
@@ -3139,7 +3240,8 @@ public sealed partial class AgentService
     private ChatRequestOptions? TightenedChoice(
         bool writeOnly = false, bool verifyOnly = false, bool noRecon = false)
     {
-        var choice = BuildToolChoice(writeOnly: writeOnly, verifyOnly: verifyOnly, noRecon: noRecon);
+        var choice = BuildToolChoice(
+            writeOnly: writeOnly, verifyOnly: verifyOnly, noRecon: noRecon, noEdit: _failureGuard.NoEdit);
         if (choice.Functions is { Count: 0 }) return null;
         return new ChatRequestOptions
         {

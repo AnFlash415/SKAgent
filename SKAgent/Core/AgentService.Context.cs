@@ -169,9 +169,15 @@ public sealed partial class AgentService
     /// </summary>
     /// <param name="reason">落盘用的触发原因；为空时按 force / midTurn 推断（manual / mid-turn / auto）。</param>
     /// <param name="allowModelSummary">为假时中途压缩只做结构性折叠（摘要请求退避中）。</param>
+    /// <param name="recordTurn">
+    /// 落盘 <c>role:"compaction"</c> 行用的轮次；为空时记当前 <c>_turnCounter</c>。
+    /// 轮首压缩在 <c>++_turnCounter</c> 之前跑，调用方传 <c>_turnCounter + 1</c>——否则这次压缩会记到
+    /// 上一轮的账上（实测会话 20261224-114818 的轮首压缩记成 turn 5，实际是 turn 6 开始前的）。
+    /// </param>
+    /// <param name="recordStep">落盘用的步数；为空时记当前 <c>_stepCounter</c>（轮首压缩传 0）。</param>
     private async Task<CompactionResult> CompactHistoryAsync(
         CancellationToken ct, bool force = false, string? instructions = null, bool midTurn = false,
-        string? reason = null, bool allowModelSummary = true)
+        string? reason = null, bool allowModelSummary = true, int? recordTurn = null, int? recordStep = null)
     {
         // 会话级熔断：摘要请求在这一阵子里连续失败过 → 只做结构性折叠，不再等一次 50 秒的超时。
         // 手动 /compact（force 且非 overflow 恢复）例外并复位计数：用户可能刚确认网关已恢复，
@@ -208,7 +214,8 @@ public sealed partial class AgentService
         if (result.Outcome != BelowThresholdOutcome)
         {
             AgentTelemetry.RecordCompaction(reason, result.Outcome, sw.Elapsed.TotalMilliseconds, ok: !result.SummaryFailed);
-            _sessions.AppendCompaction(_turnCounter, _stepCounter, reason, result.Outcome,
+            _sessions.AppendCompaction(recordTurn ?? _turnCounter, recordStep ?? _stepCounter,
+                reason, result.Outcome,
                 (long)sw.Elapsed.TotalMilliseconds, beforeUnits, EstimateHistoryTokens(),
                 beforeMessages, _history.Count, result.Structural, result.ModelRequested,
                 result.Error);
@@ -2053,6 +2060,7 @@ public sealed partial class AgentService
         "一处文件都没改",                   // ReconBudget.Format（侦察预算提醒）
         "但知识库里还没有记录这次的做法",     // KnowledgeNudge.Format（收尾沉淀提醒）
         "你还没有用 show_intent 展示计划",   // IntentNudge.Format（计划优先提醒）
+        "本任务的计划已经展示过",             // IntentNudge.ExistingPlanFormat（已有程序记录的计划）
         "用户已经通过 clarify / ask_questions 给出了方案级结论", // DecisionNudge.Format（已拍板结论提醒）
         "本轮你已经用 show_intent 展示过计划", // IntentNudge.RepeatFormat（重复展示提醒）
         "还没有用 show_intent 展示过计划",   // IntentNudge.LongTurnFormat（长轮次无计划提醒）
@@ -2063,6 +2071,10 @@ public sealed partial class AgentService
         "<goal_round>",                    // GoalPrompt.Format（跨轮目标自动续行提示词）
         "你上一条回复声称工具调用已达上限",   // DeliveryCheck.NeedsRetry（伪造预算耗尽）
         "你上一条回复把大段代码贴进了正文",   // DeliveryCheck.NeedsRetry（贴代码未落盘）
+        "本轮改动了项目文件，但还没有一次成功的构建/测试", // DeliveryVerification.UnverifiedPrompt（交付验证闸门）
+        "上一次构建/测试通过之后你又改了文件——那次验证已经不代表当前代码", // DeliveryVerification.StalePrompt（验证后又改）
+        "这是修复/排查类任务：本轮只成功跑过构建", // DeliveryVerification.BugFixNoTestPrompt（修 bug 未跑测试）
+        "任务清单还有",                     // DeliveryVerification.TodoStalePrompt（清单陈旧未更新）
         "那次验证已经过期",                 // VerifyStaleness.Format（验证过期提醒）
         "同一个文件本会话已经读了",           // ReadBudget.Format（单文件重复读取预算）
         "本轮需求里有时间驱动语义",           // TimeDrivenNudge.Format（时间驱动需求闸门）

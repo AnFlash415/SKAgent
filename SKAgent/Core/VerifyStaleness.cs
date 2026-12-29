@@ -150,6 +150,35 @@ internal static class VerifyStaleness
                || ((name is "run_command" or "wait_command") && BuildPlugin.LooksLikeBuildCommand(command));
     }
 
+    /// <summary>
+    /// 该验证是否是一次**测试**（<c>run_tests</c>，或 run_command 里跑的是测试命令）。
+    /// 构建（run_build / dotnet build / npm run build）与 lint 都不算——「构建能过 ≠ 行为对了」，
+    /// 修 bug 类任务的交付闸门据此要求「至少成功跑过一次测试」（见 <see cref="DeliveryVerification"/>）。
+    /// 判定只认常见生态的测试入口，不按「命令里有没有 test 字样」猜（`test-utils` 之类的路径不算）。
+    /// </summary>
+    public static bool IsTestVerification(string? toolName, string? command)
+    {
+        var name = Normalize(toolName);
+        if (name == "run_tests") return true;
+        if (name is not ("run_command" or "wait_command") || string.IsNullOrWhiteSpace(command)) return false;
+
+        var tokens = command.ToLowerInvariant()
+            .Split([' ', '\t', '\r', '\n', '&', '|', ';', '(', ')', '"', '\''], StringSplitOptions.RemoveEmptyEntries);
+        for (var i = 0; i < tokens.Length; i++)
+        {
+            var t = tokens[i];
+            if (t is "pytest" or "jest" or "vitest" or "ctest") return true;
+            if (t == "test" && i >= 1
+                && tokens[i - 1] is "dotnet" or "npm" or "pnpm" or "yarn" or "bun"
+                    or "cargo" or "go" or "flutter" or "gradle" or "gradlew")
+                return true;
+            if (t == "test" && i >= 2 && tokens[i - 1] == "run"
+                && tokens[i - 2] is "npm" or "pnpm" or "yarn" or "bun")
+                return true;
+        }
+        return false;
+    }
+
     /// <summary>剥掉 <c>Plugin.</c> 前缀并转小写。</summary>
     private static string Normalize(string? toolName)
         => ToolFailure.ToolName(toolName).ToLowerInvariant();

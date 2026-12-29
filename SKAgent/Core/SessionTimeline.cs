@@ -415,7 +415,10 @@ internal static class SessionTimeline
                         break;
 
                     case "turn/end":
-                        open = false;
+                        // interrupted:true 的中断轮仍算「未完成」：模型被打断时往往还差半截活，
+                        // 用户续聊最需要知道「上次停在哪」；只在真正收尾（ok / error）时才关闭。
+                        var cancelled = root.TryGetProperty("interrupted", out var intr) && intr.ValueKind == JsonValueKind.True;
+                        if (!cancelled) open = false;
                         break;
 
                     case "step/start" when open:

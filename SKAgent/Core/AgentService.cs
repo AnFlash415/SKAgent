@@ -1105,6 +1105,10 @@ public sealed partial class AgentService : IAsyncDisposable
         // 用量接着算：/cost、/status 与 --max-budget-usd 在续聊后都要基于「本会话已花的钱」。
         // 放在建历史之前无所谓，但必须在任何模型调用之前（此时 _chat 已就绪）。
         RestoreUsageFromLines(firstLoad);
+        // 上下文校准比值同理：只活在内存里，续聊/重启后不播种的话轮首压缩会拿未校准的字符估算
+        // 去比 token 阈值（实测会话 20261224-114818 turn 6 因此多压了一次）。
+        // 取最后一条带 calibratedTokens 的 request/header；没有就保持原样（新会话即空）。
+        _contextCalibration.RestoreFromLines(loaded);
         // 先恢复清单再建系统提示：【当前任务清单】一节要带上它。
         // 构造阶段 Todos 还没挂上（CreateAsync 里才赋值），那次是空操作，
         // 之后由 CreateAsync 显式再调一次。

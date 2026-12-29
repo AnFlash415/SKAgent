@@ -14,9 +14,14 @@ namespace SKAgent.Core;
 ///   <item>同签名失败第 2 次：在工具结果尾部追加提示，劝它别再原样重试；</item>
 ///   <item>同签名失败第 3 次之后：**直接拦截**，本次不执行，返回可读原因并记为失败
 ///         （不再消耗一次真实调用的时间与输出）。</item>
+///   <item>**同类失败**（工具 + 错误类别相同，参数每次都不一样）第 3 次之前：同样拦截。
+///         实测会话 <c>20261224-114818</c> 的 edit_file 换了 147 次参数、每次都是
+///         <c>[{},{newText:"尾段"}]</c> 这类残缺载荷——签名每次都不同，同签名护栏一次都拦不住；
+///         归到类别后 3 次就能拦住，并在第 2 次失败起由程序把 edit_file 从工具集里临时剔除
+///         （<see cref="NoEdit"/>），逼它走 write_file 整篇重写。</item>
 ///   <item>一轮内任意工具连续失败第 5 次：追加一次通用提示（只提示一次，不刷屏）。</item>
 ///   <item>一轮内**不同签名**累计失败第 6 次：追加一次「换思路」提示（见
-///         <see cref="WarnAtDistinctFailures"/>）。</item>
+///         <see cref="WarnAtDistinctFailures"/>）；同类失败再往后还会触发一次**升级提醒**。</item>
 /// </list>
 ///
 /// **为什么第 4 条不能用「连续失败」代替**：实测会话 <c>20261117-140403</c> 用 rea 逆向一个
@@ -54,6 +59,29 @@ internal sealed class ToolFailureGuard
     /// </summary>
     public const int WarnAtDistinctFailures = 6;
 
+    /// <summary>
+    /// 同一失败类别（工具 + 错误类别）累计到这个次数：先拦住后续同类调用（见 <see cref="BlockReason"/>），
+    /// 同时把 edit_file 从工具集里临时剔除（参数残缺形态）。取 3 与同签名一致——
+    /// 换了三次参数还是同一个毛病，说明不是偶发抖动而是这条路本身失效。
+    /// </summary>
+    public const int BlockAtCategoryFailures = 3;
+
+    /// <summary>同类失败到第 2 次：提前在结果尾部点明「同一类问题」，edit_file 参数残缺已足够触发临时禁用。</summary>
+    public const int WarnAtCategoryFailures = 2;
+
+    /// <summary>
+    /// 提醒升级阈值（P1-1）：连续失败 / 不同签名失败到这些次数时**再响一次**，但换的是更重的动作——
+    /// 不再说「换方法」，而是收紧工具集 / 阻断当前路径并告知用户。一次性闩锁只响一次的后果是：
+    /// 模型在第 5 次看到「换方法，不要继续盲试」后照样盲试到第 15 次，程序全程沉默。
+    /// </summary>
+    public const int EscalateAtConsecutiveFailures = 8;
+
+    /// <summary>不同签名失败到第 12 次：在「换思路」之后追加一次升级提醒（只说一次，避免刷屏）。</summary>
+    public const int EscalateAtDistinctFailures = 12;
+
+    /// <summary>不同的失败类别到这个数：说明问题不是「这一次写坏了」，而是「这类活干不了」→ 提示停下来问用户。</summary>
+    public const int EscalateAtDistinctCategories = 5;
+
     private readonly object _gate = new();
 
     /// <summary>签名 → 累计失败次数。</summary>
@@ -73,9 +101,42 @@ internal sealed class ToolFailureGuard
     private readonly HashSet<string> _distinctFailures = new(StringComparer.Ordinal);
     private readonly List<string> _distinctFailedTools = [];
 
+    /// <summary>
+    /// 失败类别 → 累计失败次数（只按**工具 + 错误类别**算，与具体参数无关；用来抓「换了参数还是同一个毛病」的循环）。
+    /// 与 <see cref="_identicalFailures"/> 并存：同签名管「一模一样的调用反复跑」，类别管「同一类错误反复犯」。
+    /// </summary>
+    private readonly Dictionary<string, int> _categoryFailures = new(StringComparer.Ordinal);
+
+    /// <summary>本轮出现过的不同失败类别（去重、只增不减）：用来判断「是不是好几类活都干不了」。</summary>
+    private readonly HashSet<string> _distinctCategories = new(StringComparer.Ordinal);
+
+    /// <summary>工具名（小写）→ 这个工具最近一次失败所属的类别（拦截时按它找计数，参数不同也能对上）。</summary>
+    private readonly Dictionary<string, string> _lastCategoryByTool = new(StringComparer.Ordinal);
+
+    /// <summary>类别 → 这个类别最近一次失败的原文（BlockReason 里 RetryAdvice 要以它为据）。</summary>
+    private readonly Dictionary<string, string> _lastResultByCategory = new(StringComparer.Ordinal);
+
+    /// <summary>
+    /// edit_file 是否因「参数残缺」达到阈值而应暂时从工具集剔除（<see cref="ToolTightening.Filter"/> 的 noEdit）。
+    /// 用属性而不是只给个 bool 字段：调用方（AgentService 循环头）每次请求前读一次，判据**收在护栏里**——
+    /// 类别键只有护栏知道，调用方凭类别名猜就会两头漂移。
+    /// </summary>
+    public bool NoEdit
+    {
+        get
+        {
+            lock (_gate)
+                return _categoryFailures.TryGetValue(EditArgsIncompleteCategory, out var n)
+                    && n >= WarnAtCategoryFailures;
+        }
+    }
+
     private int _consecutiveFailures;
     private bool _consecutiveHintEmitted;
     private bool _distinctHintEmitted;
+    private bool _escalatedConsecutive;
+    private bool _escalatedDistinct;
+    private bool _escalatedCategories;
 
     /// <summary>每轮对话开始时清空（与 <c>_toolErrors.Clear()</c> 同处调用）。</summary>
     public void Reset()
@@ -86,9 +147,16 @@ internal sealed class ToolFailureGuard
             _lastFailures.Clear();
             _distinctFailures.Clear();
             _distinctFailedTools.Clear();
+            _categoryFailures.Clear();
+            _distinctCategories.Clear();
+            _lastCategoryByTool.Clear();
+            _lastResultByCategory.Clear();
             _consecutiveFailures = 0;
             _consecutiveHintEmitted = false;
             _distinctHintEmitted = false;
+            _escalatedConsecutive = false;
+            _escalatedDistinct = false;
+            _escalatedCategories = false;
         }
     }
 
@@ -97,39 +165,149 @@ internal sealed class ToolFailureGuard
     /// 把原因作为工具结果回给模型）；否则返回 null。
     /// 不修改计数——被拦下的重复尝试不再累加，避免提示里出现「已失败 17 次」这种噪声。
     /// </summary>
-    public string? BlockReason(FunctionCallContent call)
+    public string? BlockReason(FunctionCallContent call) => BlockDecision(call)?.Reason;
+
+    /// <summary>
+    /// 与 <see cref="BlockReason"/> 同一次判定，但同时带回「为什么拦」的计数信息（终端提示行用：
+    /// 同签名拦截说「连续失败 N 次」，同类失败拦截说「同类失败 N 次」——两类原因不能混着报）。
+    /// </summary>
+    internal (string Reason, bool IsCategoryBlock, int Count)? BlockDecision(FunctionCallContent call)
     {
         var signature = Signature(call);
-        int count;
-        string? last;
+        var tool = ToolNameKey(call);
         lock (_gate)
         {
-            _lastFailures.TryGetValue(signature, out last);
-            if (!_identicalFailures.TryGetValue(signature, out count))
+            _lastFailures.TryGetValue(signature, out var last);
+            _identicalFailures.TryGetValue(signature, out var count);
+
+            // 同类失败优先于同签名检查：同签名在拦截前已被拦住，走不到这里；先看类别能把
+            // 「换了参数还在犯同一个错」在更早的时机（第 3 次同类失败）拦下。
+            if (BlockableCall(call, last)
+                && _lastCategoryByTool.TryGetValue(tool, out var category)
+                && _categoryFailures.TryGetValue(category, out var categoryCount)
+                && categoryCount >= BlockAtCategoryFailures)
+            {
+                var categoryLast = _lastResultByCategory.GetValueOrDefault(category) ?? last;
+                // 一次性闸门：拦下这一次后把该类计数清零——模型按建议（先 read_file 再改 / 改用 write_file）
+                // 重来一次仍在同类上栽跟头时重新累计。**参数残缺类不清零**：它走的是 NoEdit 整轮停用
+                // （edit_file 已从工具集剔除），清零会让 NoEdit 立刻翻回 false、下一轮又把坏工具发回去；
+                // 清零只影响「未找到原文 / 不唯一」这类不该整轮封死 edit_file 的类别。
+                if (!string.Equals(category, EditArgsIncompleteCategory, StringComparison.Ordinal))
+                    _categoryFailures[category] = 0;
+                return (BuildCategoryBlock(call, categoryLast, category, categoryCount), true, categoryCount);
+            }
+
+            if (count < BlockAtIdenticalFailures)
                 return null;
+
+            // 构建 / 测试 / 静态检查**永远不拦**：合法的「改 → 验证 → 再改 → 再验证」循环本来就带同一签名
+            // （run_lint 的参数全是可选的，模型通常一个都不传），第 3 次验证失败正说明错误还没修完，
+            // 恰恰是最需要它的时候。实测会话 20261207-143528 第 15:11 步：run_lint 因只有 info 被误判失败
+            // 3 次，之后每次调用都被拦成「一个参数都没传」——验证工具在最需要它时整个不可用。
+            // 跑飞的控制交给 MaxVerifySteps / VerifyReminder（它们才是预算类闸门）；
+            // 每次失败的提示（含调整方向）仍由 Record 追加到结果尾部。
+            if (StepBudget.IsVerificationTool(call.FunctionName))
+                return null;
+
+            // 等用户动手的失败（「没有选中图层」等）：改参数、换工具都无解，拦下只会让模型换出更难解释的错误
+            // （实测会话里就是这样换出了「未解析出合法的节点 ID」）。判断依据是**上一次失败的原文**
+            // （Record 存下的），不是工具名——同一工具也可能因别的原因为失败。建议由 FailureHint 给出。
+            if (ToolFailure.NeedsUserAction(last))
+                return null;
+
+            return ($"已拦截：同一个调用（{Label(call)}，工具与参数完全相同）已连续失败 {count} 次，本次未执行。"
+                + $"请停下来重新分析失败原因：先读一遍上面的错误信息，再按这个方向调整——{RetryAdvice(call, last)}；"
+                + "确实走不通就直接向用户说明卡在哪里，不要继续原样重试。", false, count);
         }
+    }
 
-        if (count < BlockAtIdenticalFailures)
-            return null;
+    /// <summary>工具名归一化（去插件前缀、转小写），作为类别计数的工具键。</summary>
+    private static string ToolNameKey(FunctionCallContent call)
+        => ToolFailure.ToolName(call.FunctionName).ToLowerInvariant();
 
-        // 构建 / 测试 / 静态检查**永远不拦**：合法的「改 → 验证 → 再改 → 再验证」循环本来就带同一签名
-        // （run_lint 的参数全是可选的，模型通常一个都不传），第 3 次验证失败正说明错误还没修完，
-        // 恰恰是最需要它的时候。实测会话 20261207-143528 第 15:11 步：run_lint 因只有 info 被误判失败
-        // 3 次，之后每次调用都被拦成「一个参数都没传」——验证工具在最需要它时整个不可用。
-        // 跑飞的控制交给 MaxVerifySteps / VerifyReminder（它们才是预算类闸门）；
-        // 每次失败的提示（含调整方向）仍由 Record 追加到结果尾部。
-        if (StepBudget.IsVerificationTool(call.FunctionName))
-            return null;
+    /// <summary>这次调用是否适合参与「同类失败」归类与拦截（验证类不拦、等用户动手的不拦）。</summary>
+    private static bool BlockableCall(FunctionCallContent call, string? last)
+        => !StepBudget.IsVerificationTool(call.FunctionName) && !ToolFailure.NeedsUserAction(last);
 
-        // 等用户动手的失败（「没有选中图层」等）：改参数、换工具都无解，拦下只会让模型换出更难解释的错误
-        // （实测会话里就是这样换出了「未解析出合法的节点 ID」）。判断依据是**上一次失败的原文**
-        // （Record 存下的），不是工具名——同一工具也可能因别的原因为失败。建议由 FailureHint 给出。
-        if (ToolFailure.NeedsUserAction(last))
-            return null;
+    /// <summary>
+    /// 该 tool 的名字：目前只有 edit_file 的编辑失败做「类别」归类（参数残缺 / 未找到 / 不唯一 / 缺失）。
+    /// 其它工具按类别拦会误伤正常迭代（如构建、搜索换关键词），不是本护栏的职责——
+    /// 不过类别只认结果原文里明确的几种文案，不按工具名硬猜。
+    /// </summary>
+    internal static string? CategoryOf(FunctionCallContent call, string? result)
+    {
+        if (string.IsNullOrEmpty(result)) return null;
+        if (ToolNameKey(call) != "edit_file") return null;
 
-        return $"已拦截：同一个调用（{Label(call)}，工具与参数完全相同）已连续失败 {count} 次，本次未执行。"
-             + $"请停下来重新分析失败原因：先读一遍上面的错误信息，再按这个方向调整——{RetryAdvice(call, last)}；"
-             + "确实走不通就直接向用户说明卡在哪里，不要继续原样重试。";
+        if (result.Contains("edits 参数残缺", StringComparison.Ordinal)
+            || result.Contains("oldText 为空但 newText 有值", StringComparison.Ordinal)
+            || result.Contains("oldText 与 newText 都为空", StringComparison.Ordinal)
+            || result.Contains("edits 为空", StringComparison.Ordinal))
+            return EditArgsIncompleteCategory;
+        if (result.Contains("未找到原文片段", StringComparison.Ordinal))
+            return "edit_file.edit_not_found";
+        if (result.Contains("原文片段不唯一", StringComparison.Ordinal))
+            return "edit_file.edit_not_unique";
+        if (result.Contains("重叠范围", StringComparison.Ordinal))
+            return "edit_file.edit_overlap";
+        if (result.Contains("缺少必填参数", StringComparison.Ordinal)
+            || result.Contains("一个参数都没传", StringComparison.Ordinal)
+            || result.Contains("参数 JSON 无法解析", StringComparison.Ordinal)
+            || result.Contains("参数类型不正确", StringComparison.Ordinal)
+            || result.Contains("参数不是合法的 JSON", StringComparison.Ordinal))
+            return "edit_file.edit_args_missing";
+        return null;
+    }
+
+    /// <summary>类别的中文说明（提示文案里点名「错在哪一类」用）。</summary>
+    private static string DescribeCategory(string category) => category switch
+    {
+        EditArgsIncompleteCategory => "edits 参数残缺：oldText 为空或只吐出了 newText 尾段",
+        "edit_file.edit_not_found" => "oldText 在文件里找不到",
+        "edit_file.edit_not_unique" => "oldText 在文件里不唯一",
+        "edit_file.edit_overlap" => "多条 edits 的范围重叠",
+        "edit_file.edit_args_missing" => "参数缺失或格式不对",
+        _ => category,
+    };
+
+    private static string BuildCategoryBlock(
+        FunctionCallContent call, string? last, string category, int count)
+        => $"已拦截：{Label(call)} 的同类失败（{DescribeCategory(category)}）已累计 {count} 次"
+            + "（参数每次不同，错因是同一种），本次未执行。"
+            + $"请按这个方向换做法——{RetryAdvice(call, last)}；"
+            + "确实走不通就直接向用户说明卡在哪里，不要继续换参数试错。";
+
+    /// <summary>升级提醒的分类（不同阈值对应不同的动作）。</summary>
+    private enum EscalationKind
+    {
+        Consecutive,
+        Distinct,
+        Categories,
+    }
+
+    /// <summary>
+    /// 升级提醒（P1-1）：到更高阈值时再响一次，且这次不再重复劝说而是给出**动作**——
+    /// 按失败类别给处方（参数残缺 → 重新生成参数 / 改用 write_file；没找到原文 → 先 read_file），
+    /// 或要求停下来把卡点交给用户。早先的一次性闩锁在第 5/6 次提示之后全程沉默，
+    /// 模型盲试到第 15 次也没人再说一句话。
+    /// </summary>
+    private string BuildEscalationHint(EscalationKind kind, FunctionCallContent call, string? last)
+    {
+        var advice = RetryAdvice(call, last);
+        return kind switch
+        {
+            EscalationKind.Consecutive =>
+                $"\n\n⚠ 已连续失败 {_consecutiveFailures} 次工具调用——前面的提醒没有改变做法。"
+                + $"现在换动作：先停掉刚才那套试法，按这个方向做——{advice}。"
+                + "做不到就直接把卡住的位置、已经排除过哪些方向告诉用户，请用户决定下一步。",
+            EscalationKind.Distinct =>
+                $"\n\n⚠ 本轮已失败 {_distinctFailures.Count} 次不同调用——换了参数还在失败。"
+                + "停止在当前工具族里打转：按上面列出的方向选一条**完全不同的手段**去做；"
+                + "三条都走不通就直接把卡点和已排除的方向交给用户定夺。",
+            _ =>
+                $"\n\n⚠ 本轮已出现 {_distinctCategories.Count} 类不同的失败（不是某一个参数写坏了）。"
+                + "停下来把当前状态、已经排除的方向和你的建议整理给用户，请用户确认方向后再继续。",
+        };
     }
 
     /// <summary>
@@ -173,6 +351,8 @@ internal sealed class ToolFailureGuard
             _lastFailures.TryGetValue(signature, out var previous);
 
             // 记住这次失败原文：后续提示要按**真实原因**给建议，而不是按工具名猜。
+            // 结果为空串时**不覆盖**旧值（Record(call, failed, "") 在并行批次/异常路径上会传空串，
+            // 覆盖成空会让下一次 BlockReason 的 RetryAdvice(call, last) 拿不到真实原因）。
             if (!string.IsNullOrWhiteSpace(result))
                 _lastFailures[signature] = result;
 
@@ -185,6 +365,34 @@ internal sealed class ToolFailureGuard
             _consecutiveFailures++;
 
             var hint = new StringBuilder();
+
+            // ---- 同类失败（工具 + 错误类别，参数每次不同）：换了参数还在犯同一个错 ----
+            // 会话 20261224-114818：edit_file 147 次失败里大量是 [{},{newText:"…"}] 这种残缺参数，
+            // 每次参数都不同 → 同签名护栏永远不触发。按类别累计到 3 次就拦，并让工具集剔除 edit_file。
+            string? category = null;
+            var categoryCount = 0;
+            if (BlockableCall(call, result) && CategoryOf(call, result) is { } cat)
+            {
+                category = cat;
+                _categoryFailures.TryGetValue(cat, out categoryCount);
+                categoryCount++;
+                _categoryFailures[cat] = categoryCount;
+                _distinctCategories.Add(cat);
+                _lastCategoryByTool[ToolNameKey(call)] = cat;
+                if (!string.IsNullOrWhiteSpace(result))
+                    _lastResultByCategory[cat] = result;
+            }
+
+            if (categoryCount == WarnAtCategoryFailures)
+            {
+                // 只在不是「同签名重复」时提示（同签名那套更精确的话术已经说过了）
+                hint.Append($"\n\n⚠ 同类失败（{label}，{DescribeCategory(category!)}）已累计 {categoryCount} 次，"
+                    + "参数每次都不同但错因是同一种。")
+                    .Append($"调整方向：{RetryAdvice(call, result)}；")
+                    .Append(NoEdit ? "这样试下去没用——edit_file 已从本轮工具集剔除，"
+                        : $"第 {BlockAtCategoryFailures} 次同类失败后会被直接拦截，")
+                    .Append("别继续换参数重试，按这个方向换做法。");
+            }
 
             if (count == WarnAtIdenticalFailures)
             {
@@ -226,9 +434,36 @@ internal sealed class ToolFailureGuard
                     hint.Append(BuildMindsetHint(_distinctFailures.Count, _distinctFailedTools));
             }
 
+            // ---- 升级提醒（P1-1）：一次性闩锁只响一次，模型照样盲试到第 15 次程序全程沉默。
+            // 到更高阈值时再响一次，并且这次给的是**动作**（收紧工具集 / 停下来问用户），不是重复劝说。
+            if (_consecutiveFailures >= EscalateAtConsecutiveFailures && !_escalatedConsecutive)
+            {
+                _escalatedConsecutive = true;
+                if (NudgeGate.Fire("failure_escalate", true))
+                    hint.Append(BuildEscalationHint(EscalationKind.Consecutive, call, result));
+            }
+
+            if (_distinctFailures.Count >= EscalateAtDistinctFailures && !_escalatedDistinct
+                && _distinctHintEmitted)
+            {
+                _escalatedDistinct = true;
+                if (NudgeGate.Fire("failure_escalate", true))
+                    hint.Append(BuildEscalationHint(EscalationKind.Distinct, call, result));
+            }
+
+            if (_distinctCategories.Count >= EscalateAtDistinctCategories && !_escalatedCategories)
+            {
+                _escalatedCategories = true;
+                if (NudgeGate.Fire("failure_escalate", true))
+                    hint.Append(BuildEscalationHint(EscalationKind.Categories, call, result));
+            }
+
             return hint.Length == 0 ? null : hint.ToString();
         }
     }
+
+    /// <summary>本次 record 后 <see cref="NoEdit"/> 是否应生效（edit_file 参数残缺已到阈值）。</summary>
+    private const string EditArgsIncompleteCategory = "edit_file.edit_args_incomplete";
 
     /// <summary>本轮出现过的**不同**失败调用数（测试与 <c>--debug</c> 用）。</summary>
     public int DistinctFailures
@@ -404,8 +639,29 @@ internal sealed class ToolFailureGuard
             if (result.Contains("编辑未应用", StringComparison.Ordinal)
                 || result.Contains("插入未应用", StringComparison.Ordinal)
                 || result.Contains("删除未应用", StringComparison.Ordinal))
+            {
+                // **参数残缺**与**oldText 没对上**是两码事，给同一句「修 oldText」等于没说
+                // （会话 20261224-114818：147 次 edit_file 只成功 1 次，全是 [{},{newText:"尾段"}] 的残缺载荷，
+                // 收到的却是「缩到能唯一定位的几行」——它根本没有 oldText 可缩）。
+                var incomplete = result.Contains("oldText 与 newText 都为空", StringComparison.Ordinal)
+                    || result.Contains("oldText 为空但 newText 有值", StringComparison.Ordinal)
+                    || result.Contains("edits 参数残缺", StringComparison.Ordinal)
+                    || result.Contains("edits 为空", StringComparison.Ordinal);
+                if (incomplete)
+                    return "edits 参数本身残缺（本次没带出完整的 oldText / newText），不是 oldText 选得不好——"
+                         + "重新生成完整的 edits 数组：每个元素同时带 oldText（文件里真实存在的原文片段，"
+                         + "先用 read_file 核对）与 newText，不要复用上一次的输出；"
+                         + "连续两次仍不完整就直接改用 write_file：先 read_file 读全文，再整篇重写（保留未改部分）";
                 return "编辑没有应用（文件未改动），原因在结果里逐条列出了：按那几条修 oldText——"
                      + "缩到能唯一定位的几行、确认与原文逐字一致，多处改动拆成多次调用";
+            }
+
+            // 因同类失败被临时停用（edit_file 参数残缺）：出口是换成 write_file，**不是**「等下一轮」。
+            // 必须排在下面「本轮未开放该工具」之前——两条共用同一个前缀。
+            if (result.Contains(ToolOfferGuard.TemporarilyDisabledMarker, StringComparison.Ordinal))
+                return "edit_file 已因「edits 参数连续残缺」被暂时停用（不是收尾轮收紧，等下一轮也没用）："
+                     + "改用 write_file——先 read_file 读全文，再整篇重写（未改部分原样保留）；"
+                     + "不要再调 edit_file 试参数";
 
             // 本轮工具集被收紧：结果里已经写清这一轮只开放哪些，下一轮会自动恢复。
             if (result.Contains("本轮未开放该工具", StringComparison.Ordinal))
@@ -430,8 +686,8 @@ internal sealed class ToolFailureGuard
                 "多半是 oldText 太长或不够唯一：缩小到能唯一定位的几行再改，"
                 + "多处改动拆成多次调用，不要整段贴进去",
             "run_command" =>
-                "换一种写法或改用专用工具（read_file / grep / list_files）；"
-                + "多行脚本先写成文件再执行，不要反复试转义",
+                "这次命令本身没跑通：先看结果里的报错行，改成专用工具（read_file / grep / list_files）"
+                + "一般能绕开 shell 引号与转义问题；多行脚本先写成文件再执行，不要反复试转义",
             _ => "换参数、换工具或换思路",
         };
     }

@@ -73,9 +73,9 @@ dotnet run -c Release -- -p "总结上次的改动" \
 
 | 平台 | 资产 | 说明 |
 |---|---|---|
-| Windows x64 | `SKAgent-v0.7.1-win-x64-aot.zip`（或 `-r2r.zip`） | 解压后得到 `SKAgent.exe` + `appsettings.json` + `SKAgent.md` + `.skagent/` |
-| Linux x64 | `SKAgent-v0.7.1-linux-x64-aot.tar.gz` | `tar -xzf …` 解压；如无执行权限先 `chmod +x SKAgent` |
-| macOS arm64 (Apple Silicon) | `SKAgent-v0.7.1-osx-arm64-aot.tar.gz` | `chmod +x SKAgent`；首次运行若被拦截执行 `xattr -d com.apple.quarantine ./SKAgent` |
+| Windows x64 | `SKAgent-v0.7.2-win-x64-aot.zip`（或 `-r2r.zip`） | 解压后得到 `SKAgent.exe` + `appsettings.json` + `SKAgent.md` + `.skagent/` |
+| Linux x64 | `SKAgent-v0.7.2-linux-x64-aot.tar.gz` | `tar -xzf …` 解压；如无执行权限先 `chmod +x SKAgent` |
+| macOS arm64 (Apple Silicon) | `SKAgent-v0.7.2-osx-arm64-aot.tar.gz` | `chmod +x SKAgent`；首次运行若被拦截执行 `xattr -d com.apple.quarantine ./SKAgent` |
 
 **首次使用先跑安装向导**（只打印现状不改东西用 `--setup --check`）：
 
@@ -91,7 +91,7 @@ SKAgent.exe --setup
 ```cmd
 :: 方式一：完整路径（PowerShell 里路径前要加 &）
 cd /d D:\你的项目
-E:\Tools\SKAgent-v0.7.1-win-x64-aot\SKAgent.exe
+E:\Tools\SKAgent-v0.7.2-win-x64-aot\SKAgent.exe
 
 :: 方式二：已通过 --setup 或 --setup --add-to-path 加入 PATH 后（新开终端）
 cd /d D:\你的项目
@@ -162,12 +162,12 @@ dotnet publish SKAgent -c Release -p:PublishProfile=win-x64-aot
 
 - `.github/workflows/release.yml` 在推送 `v*` tag（或手动触发）时，用 GitHub Actions 的 Windows / Linux / macOS 各自构建（Windows 上另跑离线 E2E），并编译 Native AOT 发布包（`win-x64` / `linux-x64` / `osx-arm64`），自动上传到对应的 GitHub Release。
 - macOS arm64 的托管 runner 容量长期紧张（排队 15 分钟即被自动取消），因此 macOS job 改为在 `macos-15-intel`（x64）上交叉编译 `osx-arm64`——.NET Native AOT 支持同一 macOS 上 x64↔arm64 交叉编译，产物由 `file` 校验为 arm64；该 job 仍设为非阻断（`continue-on-error`），Windows / Linux 照常构建上传。
-- 已发布的 `v0.7.1` Release 附带 `SKAgent-v0.7.1-win-x64-r2r.zip`（Windows x64 自包含，ReadyToRun 预编译，由维护者本机构建）、`SKAgent-v0.7.1-win-x64-aot.zip`、`SKAgent-v0.7.1-linux-x64-aot.tar.gz` 与 `SKAgent-v0.7.1-osx-arm64-aot.tar.gz`（后三者由流水线产出）。首次使用运行 `SKAgent.exe --setup`（或 `--setup --check` 只读查看）即可配置网关并打印使用说明。
+- 已发布的 `v0.7.2` Release 附带 `SKAgent-v0.7.2-win-x64-aot.zip`、`SKAgent-v0.7.2-linux-x64-aot.tar.gz` 与 `SKAgent-v0.7.2-osx-arm64-aot.tar.gz`（由流水线产出）；`v0.7.1` Release 另附 `SKAgent-v0.7.1-win-x64-r2r.zip`（Windows x64 自包含，ReadyToRun 预编译，由维护者本机构建），需要 r2r 版也可在本地 `dotnet publish SKAgent -c Release -p:PublishProfile=win-x64-r2r` 构建。首次使用运行 `SKAgent.exe --setup`（或 `--setup --check` 只读查看）即可配置网关并打印使用说明。
 - Native AOT 不能跨操作系统编译（需要目标平台的链接器与 SDK），同一系统内 x64↔arm64 交叉编译可行；二进制资产只放 GitHub Release，不进 git 历史。
 
 ## 测试与本地 CI
 
-`E2ETest` 直接编译 SKAgent 源文件做端到端断言（离线用例 406 组、2181 条断言，覆盖工具、终端渲染、上下文、权限、会话、插件、安装向导等）：
+`E2ETest` 直接编译 SKAgent 源文件做端到端断言（离线用例 417 组、2237 条断言，覆盖工具、终端渲染、上下文、权限、会话、插件、安装向导等）：
 
 ```bash
 cd E2ETest

@@ -21,11 +21,12 @@ namespace SKAgent.Core;
 ///
 /// 事件脊柱（只负责记录执行轨迹，不参与对话重建；所有读取侧对未知 role 静默忽略）：
 ///   - turn/start      : { role, ts, turn, model }
-///   - turn/end        : { role, ts, turn, outcome, replyChars, steps }
+///   - turn/end        : { role, ts, turn, outcome, replyChars, steps, interrupted? }   （interrupted:true = 用户中断/取消，该轮仍按未完成提示）
 ///   - step/start      : { role, ts, turn, step }
 ///   - step/end        : { role, ts, turn, step, toolCalls }
 ///   - request/header  : { role, ts, turn, step, attempt, model, messages, estimatedTokens, maxTokens, streaming, calibratedTokens? }
-///   - assistant/attempt: { role, ts, turn, step, attempt, outcome, latencyMs, contentChars, toolCalls, error? }
+///   - assistant/attempt: { role, ts, turn, step, attempt, outcome, latencyMs, contentChars, toolCalls, error?, finishReason? }
+///   - notice          : { role, ts, turn, step, level, content }   （过程告警落盘：如输出截断可能让工具参数残缺）
 ///   - deliverables/presented: { role, ts, turn, files:[{path, description}] }   （present 声明的交付物）
 ///   - workspace/changes: { role, ts, turn, files:[{path, action, added, removed, deleted}], added, removed }
 ///   - session/title   : { role, ts, title }                    （首条用户消息压成的会话标题）
@@ -56,6 +57,7 @@ public sealed class SessionStore
     private static readonly HashSet<string> MetadataRoles = new(StringComparer.OrdinalIgnoreCase)
     {
         "header", "turn/start", "turn/end", "step/start", "step/end", "request/header", "assistant/attempt",
+        "notice",
         "deliverables/presented", "workspace/changes", "session/title",
         "job/registered", "job/settled", "goal/change", "goal/round",
         "workflow/run-start", "workflow/node-start", "workflow/node-end", "workflow/run-end",
@@ -878,12 +880,19 @@ public sealed class SessionStore
     public void AppendTurnStart(int turn, string model) =>
         AppendLine(new JsonObject { ["role"] = "turn/start", ["ts"] = DateTime.Now, ["turn"] = turn, ["model"] = model });
 
-    public void AppendTurnEnd(int turn, string outcome, int replyChars, int steps) =>
-        AppendLine(new JsonObject
+    public void AppendTurnEnd(int turn, string outcome, int replyChars, int steps, bool interrupted = false)
+    {
+        var row = new JsonObject
         {
             ["role"] = "turn/end", ["ts"] = DateTime.Now, ["turn"] = turn, ["outcome"] = outcome,
             ["replyChars"] = replyChars, ["steps"] = steps,
-        });
+        };
+        // 只有中断（用户取消/异常）才写这个字段：正常收尾不多一列；
+        // <see cref="SessionTimeline.DetectUnfinishedTurn"/> 看到 interrupted:true 的 turn/end 时
+        // 不把该轮当成「正常结束」——被中断的轮仍算未完成，续聊时照常提示。
+        if (interrupted) row["interrupted"] = true;
+        AppendLine(row);
+    }
 
     public void AppendStepStart(int turn, int step) =>
         AppendLine(new JsonObject { ["role"] = "step/start", ["ts"] = DateTime.Now, ["turn"] = turn, ["step"] = step });
@@ -954,12 +963,28 @@ public sealed class SessionStore
     }
 
     public void AppendAttempt(
-        int turn, int step, int attempt, string outcome, long latencyMs, int contentChars, int toolCalls, string? error = null) =>
+        int turn, int step, int attempt, string outcome, long latencyMs, int contentChars, int toolCalls,
+        string? error = null, string? finishReason = null) =>
         AppendLine(new JsonObject
         {
             ["role"] = "assistant/attempt", ["ts"] = DateTime.Now, ["turn"] = turn, ["step"] = step,
             ["attempt"] = attempt, ["outcome"] = outcome, ["latencyMs"] = latencyMs,
             ["contentChars"] = contentChars, ["toolCalls"] = toolCalls, ["error"] = error,
+            // finish_reason 原文（stop / length / tool_calls …）：复盘时据此判断这次回复是不是被
+            // MaxTokens 截断的——只记 outcome=ok 看不出半句话被当成完整结论交付。
+            ["finishReason"] = finishReason,
+        });
+
+    /// <summary>
+    /// 记录一条过程告警（如 <see cref="OutputTruncation"/> 的「工具参数可能不完整」）。
+    /// 与 <see cref="AppendNotification"/> 不同：不参与对话重建，只作执行轨迹留痕，
+    /// 复盘时能看到当时确实警告过参数残缺（事件脊柱口径，见 <see cref="MetadataRoles"/>）。
+    /// </summary>
+    public void AppendNotice(int turn, int step, string level, string content) =>
+        AppendLine(new JsonObject
+        {
+            ["role"] = "notice", ["ts"] = DateTime.Now, ["turn"] = turn, ["step"] = step,
+            ["level"] = level, ["content"] = content,
         });
 
     /// <summary>记录模型声明的交付物（deliverables/presented）。只存路径与描述，不复制文件内容。</summary>

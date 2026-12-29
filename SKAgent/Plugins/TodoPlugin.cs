@@ -50,7 +50,57 @@ public sealed class TodoPlugin
     /// 清单变更回调（宿主用来落盘并刷新系统提示）。写入/清空成功后调用，参数是**完整**清单；
     /// 传空列表表示「已清空」。恢复历史清单走 <see cref="Load"/>，不触发本回调（否则会重复落盘）。
     /// </summary>
-    public Action<IReadOnlyList<TodoItem>>? OnChanged { get; set; }
+    public Action<IReadOnlyList<TodoItem>>? OnChanged
+    {
+        get { lock (_lock) return _onChanged; }
+        set { lock (_lock) _onChanged = value; }
+    }
+
+    // 同一步工具批内多个 todo 写入（如一次请求里 5 个 todo_mark）合并成一次广播：
+    // 会话文件只记最终态、清单面板只重绘一次（会话 20261226-151148 T1 S39：5 次 OnChanged → 5 条 todo 行）。
+    private Action<IReadOnlyList<TodoItem>>? _onChanged;
+    private int _batchDepth;
+    private bool _notifyPending;
+
+    /// <summary>进入批量作用域：作用域内的清单变更先记着，<see cref="EndBatch"/> 时用最终快照广播一次。</summary>
+    public void BeginBatch()
+    {
+        lock (_lock) _batchDepth++;
+    }
+
+    /// <summary>退出批量作用域：最外层退出且期间确实改过清单时，用最终快照调一次 <see cref="OnChanged"/>。</summary>
+    public void EndBatch()
+    {
+        IReadOnlyList<TodoItem>? snapshot = null;
+        Action<IReadOnlyList<TodoItem>>? callback = null;
+        lock (_lock)
+        {
+            if (_batchDepth > 0) _batchDepth--;
+            if (_batchDepth == 0 && _notifyPending)
+            {
+                _notifyPending = false;
+                snapshot = _items.ToArray();
+                callback = _onChanged;
+            }
+        }
+        if (snapshot is not null) callback?.Invoke(snapshot);
+    }
+
+    /// <summary>广播变更：批量作用域内只登记，否则立即调 <see cref="OnChanged"/>（直接调用保持逐次触发）。</summary>
+    private void NotifyChanged(IReadOnlyList<TodoItem> items)
+    {
+        Action<IReadOnlyList<TodoItem>>? callback;
+        lock (_lock)
+        {
+            if (_batchDepth > 0)
+            {
+                _notifyPending = true;
+                return;
+            }
+            callback = _onChanged;
+        }
+        callback?.Invoke(items);
+    }
 
     /// <summary>
     /// 用落盘的清单恢复状态（续聊时调用）。不打印、不触发 <see cref="OnChanged"/>。
@@ -94,7 +144,7 @@ public sealed class TodoPlugin
             _emptyReads = 0;
         }
         Render(parsed);
-        OnChanged?.Invoke(parsed);
+        NotifyChanged(parsed);
 
         if (parsed.Count == 0) return "任务清单已清空。";
         var done = parsed.Count(t => t.Status == "completed");
@@ -163,7 +213,7 @@ public sealed class TodoPlugin
         // 刻意**不**打印整张清单：单项更新一步一次，把整表刷进对话流等于把「抄表」
         // 从模型挪到终端上重演一遍。执行期清单常驻中区（TodoChangedEvent），
         // 非界面模式看回执里的「第几项 + 进度摘要」就够了。
-        OnChanged?.Invoke(updated);
+        NotifyChanged(updated);
 
         var done = updated.Count(t => t.Status == "completed");
         var current = updated.FirstOrDefault(t => t.Status == "in_progress");
@@ -544,7 +594,7 @@ public sealed class TodoPlugin
             _items.Clear();
             _emptyReads = 0;
         }
-        OnChanged?.Invoke([]);
+        NotifyChanged([]);
         return "任务清单已清空。";
     }
 

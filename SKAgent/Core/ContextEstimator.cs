@@ -1,3 +1,4 @@
+using System.Text.Json;
 using SKAgent.Llm;
 
 namespace SKAgent.Core;
@@ -135,6 +136,57 @@ internal sealed class ContextCalibration
     /// <summary>token → 估算单位（按 token 定的预算换算回单位，供逐条消息累加时比较）；无可用比值时原样返回。</summary>
     public long ToUnits(long tokens, string? model)
         => RatioFor(model) is { } r ? (long)Math.Round(tokens / r) : tokens;
+
+    /// <summary>
+    /// 续聊恢复上次进程留下的校准比值：取会话文件中**最后一条**满足条件的
+    /// <c>request/header</c>（<c>model</c> 非空白、<c>estimatedTokens ≥ <see cref="MinSampleUnits"/></c>、
+    /// <c>calibratedTokens &gt; 0</c>），把 <c>calibratedTokens / estimatedTokens</c> 夹到
+    /// [<see cref="MinRatio"/>, <see cref="MaxRatio"/>] 后**直接设定**（不平滑——这本来就是
+    /// 上次进程已经平滑过的结果）；无合格行时返回 false 且不改动状态。
+    ///
+    /// 为什么需要：校准只活在进程内存里，重启/续聊后 <see cref="RatioFor"/> 恒为 null，
+    /// 轮首压缩拿未校准的字符估算去比 MaxContextTokens 的 token 阈值——实测会话 20261224-114818
+    /// turn 6 step 1 的 request/header 已经丢了 calibratedTokens，229,929 字符单位 × 1.0 会
+    /// 误触发一次 14 秒的模型摘要，而真实用量只有 88,265 tokens（比值 0.37）。
+    /// </summary>
+    public bool RestoreFromLines(IReadOnlyList<string>? lines)
+    {
+        if (lines is null) return false;
+        string? model = null;
+        double ratio = 0;
+        foreach (var line in lines)
+        {
+            if (string.IsNullOrWhiteSpace(line)) continue;
+            try
+            {
+                using var doc = JsonDocument.Parse(line);
+                var root = doc.RootElement;
+                if (root.ValueKind != JsonValueKind.Object) continue;
+                if (!root.TryGetProperty("role", out var roleEl) || roleEl.ValueKind != JsonValueKind.String
+                    || roleEl.GetString() != "request/header") continue;
+                var name = root.TryGetProperty("model", out var mv) && mv.ValueKind == JsonValueKind.String
+                    ? (mv.GetString() ?? "").Trim()
+                    : "";
+                if (name.Length == 0) continue;
+                if (!root.TryGetProperty("estimatedTokens", out var estEl) || !estEl.TryGetInt64(out var est)) continue;
+                if (!root.TryGetProperty("calibratedTokens", out var calEl) || !calEl.TryGetInt64(out var cal)) continue;
+                if (est < MinSampleUnits || cal <= 0) continue;
+                model = name;
+                ratio = Math.Clamp((double)cal / est, MinRatio, MaxRatio);
+            }
+            catch
+            {
+                // 坏行跳过：会话文件可能被旧版本或手工改过，一行解析失败不影响其余行。
+            }
+        }
+        if (model is null) return false;
+        lock (_gate)
+        {
+            _model = model;
+            _ratio = ratio;
+        }
+        return true;
+    }
 
     public void Reset()
     {

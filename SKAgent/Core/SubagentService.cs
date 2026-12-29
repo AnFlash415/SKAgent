@@ -389,7 +389,8 @@ public sealed class SubagentService
                     // 工具表只剩占位工具——网关忽略 tool_choice、或模型照旧凭记忆调用时，
                     // 此前照样执行，等于「强制收尾」只是一句劝说（实测同一缺陷在主循环白跑过 127 秒的 pip install）。
                     // 排在权限之后：被用户禁用的工具该报「已拦截」，不是「本轮未开放」。
-                    if (ToolOfferGuard.Denial(fnName, ToolOfferGuard.Offered(settings.ToolChoice?.Functions))
+                    if (ToolOfferGuard.Denial(
+                            fnName, ToolOfferGuard.Offered(settings.ToolChoice?.Functions), _failureGuard.NoEdit)
                         is { } notOffered)
                     {
                         Console.Error.WriteLine($"[子代理] 本轮未开放 {callLabel}");
@@ -415,10 +416,12 @@ public sealed class SubagentService
 
                     // 重复失败护栏（与主 Agent 同规则）：同一签名已失败到上限就不再真实执行，
                     // 省下的步数留给其它思路。返回的可读原因同样进历史，模型知道为什么被拦。
-                    if (_failureGuard.BlockReason(call) is { } blocked)
+                    if (_failureGuard.BlockDecision(call) is { } decision)
                     {
-                        Console.Error.WriteLine($"[子代理] 拦截 {callLabel}: 重复失败（同一调用已失败 {ToolFailureGuard.BlockAtIdenticalFailures} 次）");
-                        history.Add(new FunctionResultContent(call, blocked).ToChatMessage());
+                        Console.Error.WriteLine(decision.IsCategoryBlock
+                            ? $"[子代理] 拦截 {callLabel}: 同类失败已累计 {decision.Count} 次"
+                            : $"[子代理] 拦截 {callLabel}: 重复失败（同一调用已失败 {ToolFailureGuard.BlockAtIdenticalFailures} 次）");
+                        history.Add(new FunctionResultContent(call, decision.Reason).ToChatMessage());
                         continue;
                     }
 

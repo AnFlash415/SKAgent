@@ -61,6 +61,8 @@ Part18(cmdArgs, onlyPlugin, onlyChat, root, skillsDir);   // 测试 3.286 – 3.
 Part19(cmdArgs, onlyPlugin, onlyChat, root, skillsDir);   // 测试 3.362 – 3.369
 Part20(cmdArgs, onlyPlugin, onlyChat, root, skillsDir);   // 测试 3.370 – 3.400
 Part21(cmdArgs, onlyPlugin, onlyChat, root, skillsDir);   // 测试 3.401 – 3.403
+Part22(cmdArgs, onlyPlugin, onlyChat, root, skillsDir);   // 测试 3.404 – 3.410
+Part23(cmdArgs, onlyPlugin, onlyChat, root, skillsDir);   // 测试 3.411 – 3.414
 
 // -----------------------------------------------------------------
 // 4. 网关对话（Agent 自动调用技能插件）

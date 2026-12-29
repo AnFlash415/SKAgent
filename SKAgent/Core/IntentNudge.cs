@@ -78,9 +78,16 @@ internal static class IntentNudge
     /// <summary>
     /// 本批之后是否应当注入提醒：本轮还没见过 show_intent、未出计划的写操作累计到阈值、
     /// 且本轮没提醒过。纯函数，调用方直接用返回值判断并把 <c>nudged</c> 置位。
+    ///
+    /// <paramref name="hasExistingPlan"/> 为真表示程序已经记录了这份计划（<c>Decisions.CurrentPlan</c>，
+    /// 每轮由【执行计划（程序记录）】注入系统提示，压缩/续聊都不丢）——此时不再催「补一次 show_intent」，
+    /// 而是换 <see cref="ExistingPlanFormat"/> 提醒按既有计划继续。实测会话 20261224-114818 turn 6：
+    /// 提醒之后模型又调一次 show_intent，把同一份计划以「已完成/进行中」再展示一遍，用户看到两份几乎一样的意图树。
     /// </summary>
-    public static string? HintFor(bool plannedThisTurn, int writesWithoutPlan, bool nudged)
-        => !plannedThisTurn && !nudged && writesWithoutPlan >= WriteThreshold ? Format() : null;
+    public static string? HintFor(bool plannedThisTurn, int writesWithoutPlan, bool nudged, bool hasExistingPlan = false)
+        => !plannedThisTurn && !nudged && writesWithoutPlan >= WriteThreshold
+            ? (hasExistingPlan ? ExistingPlanFormat() : Format())
+            : null;
 
     /// <summary>
     /// 侦察阶段的计划提醒：还没 show_intent 就已经连续只读侦察，跨过一个
@@ -161,6 +168,25 @@ internal static class IntentNudge
     /// <summary>终端一行提示（具体文案留给模型）。</summary>
     public static string ConsoleLine()
         => "! 没先展示计划就改文件，已提醒模型补计划（含规则与执行者）";
+
+    /// <summary>
+    /// 已有程序记录的计划的提醒文案（<see cref="HintFor"/> 的 <c>hasExistingPlan</c> 分支）。
+    ///
+    /// 与 <see cref="Format"/> 的区别：计划不是「还没展示」，而是早已展示并由程序记在
+    /// 【执行计划（程序记录）】里——此时再催「补一次 show_intent」只会换来一份重复的意图树
+    /// （实测会话 20261224-114818 turn 6 正是如此）。首句固定片段「本任务的计划已经展示过」
+    /// 供 <c>InjectedPromptMarkers</c> 识别，改文案时必须保留，且不要与 <see cref="Format"/> /
+    /// <see cref="RepeatFormat"/> / <see cref="LongTurnFormat"/> 的首句撞车。
+    /// </summary>
+    public static string ExistingPlanFormat()
+        => "⚠ 本任务的计划已经展示过，并由程序记录在系统提示的【执行计划（程序记录）】里（上下文压缩、续聊都不会丢），"
+         + "不要再调用 show_intent 把同一份计划重新展示一遍。按那份计划继续执行当前步骤即可；"
+         + "如果侦察后发现计划需要修订，直接把修订后的目标 / 复用 / 规则 / 步骤写在正文里告诉用户。"
+         + "（唯一例外：用户明确换了任务、重新定义了目标——那才需要再调一次并传 replaceGoal=true 换掉旧总目标。）";
+
+    /// <summary>已有程序记录的计划的终端一行（与 <see cref="ConsoleLine"/> 区分，便于判断是哪道闸门先触发）。</summary>
+    public static string ExistingPlanConsoleLine()
+        => "! 已有程序记录的计划，已提醒模型按既有计划继续、无需重新 show_intent";
 
     /// <summary>
     /// 重复展示提醒文案：本轮已经展示过计划、又调了一次 show_intent 时注入。

@@ -53,7 +53,13 @@ internal static class StatusQueryNudge
 
     /// <summary>清单里是否还有未完成项（pending / in_progress）。空清单或 null 按「没有」处理。</summary>
     public static bool HasUnfinished(IReadOnlyList<TodoPlugin.TodoItem>? todos)
-        => todos is { Count: > 0 } && todos.Any(t => TodoPlugin.NormalizeStatus(t.Status) != "completed");
+        => UnfinishedCount(todos) > 0;
+
+    /// <summary>清单里未完成项的条数（pending / in_progress）。空清单或 null 为 0。</summary>
+    public static int UnfinishedCount(IReadOnlyList<TodoPlugin.TodoItem>? todos)
+        => todos is { Count: > 0 }
+            ? todos.Count(t => TodoPlugin.NormalizeStatus(t.Status) != "completed")
+            : 0;
 
     /// <summary>
     /// 注入在用户询问之后的系统提醒。首句含固定片段「这是一次执行中的进度询问」，

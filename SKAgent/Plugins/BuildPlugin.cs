@@ -568,8 +568,11 @@ public sealed partial class BuildPlugin
     /// <summary>一条编译诊断（file 为空表示没有位置信息）。</summary>
     internal sealed record Diagnostic(string Severity, string Code, string Message, string File, int Line, int Column);
 
+    // 错误码不要求含数字：dotnet format 给的是 `error WHITESPACE:` / `error IDE0055:` 这类形态
+    // （会话 20261226-151148：`AsdaE3.cs(206,72): error WHITESPACE: 修复空格格式。 删除 1 字符。 [*.csproj]`
+    //  两条正则都不认，run_lint 误报「未能解析出诊断」）。这里已由「文件(行,列):」锚定，放宽无假阳性风险。
     [GeneratedRegex(
-        @"^(?<file>[^()\r\n]+)\((?<line>\d+),(?<col>\d+)\)\s*:\s*(?<sev>error|warning)\s+(?<code>[A-Za-z]+\d+)\s*:\s*(?<msg>.+?)\s*(?:\[[^\]]*\])?\s*$",
+        @"^(?<file>[^()\r\n]+)\((?<line>\d+),(?<col>\d+)\)\s*:\s*(?<sev>error|warning)\s+(?<code>[A-Za-z][A-Za-z0-9]*)\s*:\s*(?<msg>.+?)\s*(?:\[[^\]]*\])?\s*$",
         RegexOptions.IgnoreCase)]
     private static partial Regex RxMsBuildDiag { get; }
 
@@ -583,8 +586,8 @@ public sealed partial class BuildPlugin
     // （会话 20261202-095642：`npm run build` 38 个错误全是这种写法，旧解析器一条都不认，
     //   失败构建只回了一堆 suggestion 的尾部噪声）。文件段同样要容得下盘符。
     [GeneratedRegex(
-        // 错误码在 TS 里是纯数字（2741 / 2322），也兼容 CS1234 这类带字母的写法。
-        @"^(?<file>.+?):(?<line>\d+):(?<col>\d+)\s+-\s+(?<sev>error|warning)\s+(?<code>[A-Za-z]*\d+)?\s*:\s*(?<msg>.+?)\s*$",
+        // 错误码在 TS 里是纯数字（2741 / 2322），也兼容 CS1234 / WHITESPACE 这类带字母的写法。
+        @"^(?<file>.+?):(?<line>\d+):(?<col>\d+)\s+-\s+(?<sev>error|warning)\s+(?<code>[A-Za-z][A-Za-z0-9]*|\d+)?\s*:\s*(?<msg>.+?)\s*$",
         RegexOptions.IgnoreCase)]
     private static partial Regex RxDashDiag { get; }
 
@@ -604,8 +607,11 @@ public sealed partial class BuildPlugin
     //   "C:\…\A.csproj : error NETSDK1004: …"（项目级，前缀可含盘符）
     //   "C:\…\ReconnectModal.razor.js : error BLAZOR106: …"（文件级，前缀是任意文件路径）
     //   "error NU1101: …"（裸错误码，没有前缀）
+    // 错误码同样放宽为「字母开头、可含数字」（`error WHITESPACE: …`、`warning IDE0005: …`）；
+    // 防误判仍靠下面 ParseDiagnostics 里的 LooksLikeFilePathPrefix（前缀必须是文件路径或空）
+    // 与 `: warning:` 排除——`中文提示: error ABC123:`、`Error: something happened` 照旧不收（3.87 / 3.379）。
     [GeneratedRegex(
-        @"^(?:(?<prefix>.*?)\s*:\s*)?(?<sev>error|warning)\s+(?<code>[A-Za-z]+\d+)\s*:\s*(?<msg>.+?)\s*(?:\[[^\]]*\])?\s*$",
+        @"^(?:(?<prefix>.*?)\s*:\s*)?(?<sev>error|warning)\s+(?<code>[A-Za-z][A-Za-z0-9]*)\s*:\s*(?<msg>.+?)\s*(?:\[[^\]]*\])?\s*$",
         RegexOptions.IgnoreCase)]
     private static partial Regex RxBareDiag { get; }
 
@@ -921,7 +927,8 @@ public sealed partial class BuildPlugin
     }
 
     /// <summary>
-    /// 从构建输出里提取诊断：支持 MSBuild <c>file(line,col): error CSxxxx: msg</c>、
+    /// 从构建输出里提取诊断：支持 MSBuild <c>file(line,col): error CSxxxx: msg</c>（含
+    /// <c>dotnet format</c> 的无数字代码如 <c>error WHITESPACE: msg</c>）、
     /// GCC/clang <c>file:line:col: error: msg</c>、Rust <c>error[E0308]: msg</c>、
     /// vuedx <c>file:line:col - error NNNN: msg</c>、Dart analyze 的两种形态
     /// （<c>sev • msg • file:line:col • code</c> 与 <c>sev - msg - file:line:col - code</c>）
