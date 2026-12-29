@@ -19,13 +19,10 @@ on:
   workflow_dispatch:
     inputs:
       macos_runner:
-        description: 'macOS job 使用的 runner 标签（macos-15-intel = x64 交叉编 osx-arm64；macos-15 = arm64 原生）'
+        description: 'macOS job 的 runner 标签（macos-15-intel = x64 交叉编 osx-arm64；macos-15 / macos-26 = arm64 原生；带 large/xlarge 为 larger runner）'
         required: false
         default: 'macos-15-intel'
-        type: choice
-        options:
-          - macos-15-intel
-          - macos-15
+        type: string
 
 permissions:
   contents: write
@@ -99,7 +96,7 @@ jobs:
           fi
 
       - name: Smoke test
-        if: ${{ matrix.cross == false || inputs.macos_runner == 'macos-15' }}
+        if: ${{ matrix.cross == false || contains(fromJSON('["macos-15","macos-26","macos-15-xlarge","macos-26-xlarge"]'), inputs.macos_runner) }}
         shell: bash
         run: |
           set -euo pipefail
@@ -112,7 +109,7 @@ jobs:
 
       # 交叉编译产物（x64 宿主机编出的 arm64 Mach-O）无法在本机执行，改为校验架构。
       - name: Verify cross-compiled binary
-        if: ${{ matrix.cross == true && inputs.macos_runner != 'macos-15' }}
+        if: ${{ matrix.cross == true && !contains(fromJSON('["macos-15","macos-26","macos-15-xlarge","macos-26-xlarge"]'), inputs.macos_runner) }}
         shell: bash
         run: |
           set -euo pipefail
