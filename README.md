@@ -75,9 +75,9 @@ dotnet run -c Release -- -p "总结上次的改动" \
 |---|---|---|
 | Windows x64 | `SKAgent-v0.7.2-win-x64-aot.zip` | 解压后得到 `SKAgent.exe` + `appsettings.json` + `SKAgent.md` + `.skagent/` |
 | Linux x64 | `SKAgent-v0.7.2-linux-x64-aot.tar.gz` | `tar -xzf …` 解压；如无执行权限先 `chmod +x SKAgent` |
-| macOS arm64 (Apple Silicon) | `SKAgent-v0.7.2-osx-arm64-aot.tar.gz` | 由流水线在 macOS runner 可用时补传（发布时该 job 因 runner 排队被自动取消，可手动重跑 `release` workflow 或本地交叉编译，见第 4 节）；`chmod +x SKAgent`；首次运行若被拦截执行 `xattr -d com.apple.quarantine ./SKAgent` |
+| macOS arm64 (Apple Silicon) | `SKAgent-v0.7.2-osx-arm64-aot.tar.gz` | `chmod +x SKAgent`；首次运行若被拦截执行 `xattr -d com.apple.quarantine ./SKAgent` |
 
-> Release 资产由 [`.github/workflows/release.yml`](.github/workflows/release.yml) 的 Windows / Linux / macOS 三个 job 构建 Native AOT 发布包并上传。`v0.7.2` 发布时 macOS job 因托管 runner 排队 15 分钟未分配被自动取消，因此 Release 里暂无 `osx-arm64` 包（Windows / Linux 照常上传）；`win-x64-r2r.zip` 不在流水线产出，需本机构建。
+> Release 资产由 [`.github/workflows/release.yml`](.github/workflows/release.yml) 的 Windows / Linux / macOS 三个 job 构建 Native AOT 发布包并上传。macOS 托管 runner 容量紧张时排队 15 分钟会被自动取消（`osx-arm64` job 非阻断，Windows / Linux 照常上传）；`v0.7.2` 的 macOS 包是在手动重跑 `release` workflow 后补传的，`win-x64-r2r.zip` 不在流水线产出，需本机构建。
 
 **首次使用先跑安装向导**（只打印现状不改东西用 `--setup --check`）：
 
@@ -163,8 +163,8 @@ dotnet publish SKAgent -c Release -p:PublishProfile=win-x64-aot
 4. 发布 Release 资产：
 
 - `.github/workflows/release.yml` 在推送 `v*` tag（或手动触发）时，用 GitHub Actions 的 Windows / Linux / macOS 各自构建（Windows 上另跑离线 E2E），并编译 Native AOT 发布包（`win-x64` / `linux-x64` / `osx-arm64`），自动上传到对应的 GitHub Release。
-- macOS arm64 的托管 runner 容量长期紧张（排队 15 分钟即被自动取消），因此 macOS job 改为在 `macos-15-intel`（x64）上交叉编译 `osx-arm64`——.NET Native AOT 支持同一 macOS 上 x64↔arm64 交叉编译，产物由 `file` 校验为 arm64；该 job 仍设为非阻断（`continue-on-error`），Windows / Linux 照常构建上传。
-- 已发布的 `v0.7.2` Release 附带由流水线产出的 `SKAgent-v0.7.2-win-x64-aot.zip` 与 `SKAgent-v0.7.2-linux-x64-aot.tar.gz`；`SKAgent-v0.7.2-osx-arm64-aot.tar.gz` 在 macOS runner 可用时补传（发布时该 job 因 runner 排队 15 分钟未分配被自动取消——可在 GitHub Actions 页手动重跑 `release` workflow，或在本机交叉编译 `dotnet publish SKAgent/SKAgent.csproj -c Release -r osx-arm64 -p:PublishAot=true --self-contained true`）。`v0.7.1` Release 另附 `SKAgent-v0.7.1-win-x64-r2r.zip`（Windows x64 自包含，ReadyToRun 预编译，由维护者本机构建），需要 r2r 版也可在本地 `dotnet publish SKAgent -c Release -p:PublishProfile=win-x64-r2r` 构建。首次使用运行 `SKAgent.exe --setup`（或 `--setup --check` 只读查看）即可配置网关并打印使用说明。
+- macOS arm64 的托管 runner 容量长期紧张（排队 15 分钟即被自动取消），因此 macOS job 改为在 `macos-15-intel`（x64）上交叉编译 `osx-arm64`——.NET Native AOT 支持同一 macOS 上 x64↔arm64 交叉编译，产物由 `file` 校验为 arm64；该 job 仍设为非阻断（`continue-on-error`），Windows / Linux 照常构建上传。手动触发（`workflow_dispatch`）时可用 `macos_runner` 输入临时换池（`macos-15-intel` 默认 / `macos-15` / `macos-26` / `macos-26-intel`；arm64 原生标签会改跑本机冒烟，x64 标签保持交叉编译 + `file` 校验）。
+- 已发布的 `v0.7.2` Release 附带由流水线产出的 `SKAgent-v0.7.2-win-x64-aot.zip`、`SKAgent-v0.7.2-linux-x64-aot.tar.gz` 与 `SKAgent-v0.7.2-osx-arm64-aot.tar.gz`（macOS 包在 runner 容量恢复后补传）；`v0.7.1` Release 另附 `SKAgent-v0.7.1-win-x64-r2r.zip`（Windows x64 自包含，ReadyToRun 预编译，由维护者本机构建），需要 r2r 版也可在本地 `dotnet publish SKAgent -c Release -p:PublishProfile=win-x64-r2r` 构建。首次使用运行 `SKAgent.exe --setup`（或 `--setup --check` 只读查看）即可配置网关并打印使用说明。
 - Native AOT 不能跨操作系统编译（需要目标平台的链接器与 SDK），同一系统内 x64↔arm64 交叉编译可行；二进制资产只放 GitHub Release，不进 git 历史。
 
 ## 测试与本地 CI
