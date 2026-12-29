@@ -17,6 +17,15 @@ on:
     tags:
       - 'v*'
   workflow_dispatch:
+    inputs:
+      macos_runner:
+        description: 'macOS job 使用的 runner 标签（macos-15-intel = x64 交叉编 osx-arm64；macos-15 = arm64 原生）'
+        required: false
+        default: 'macos-15-intel'
+        type: choice
+        options:
+          - macos-15-intel
+          - macos-15
 
 permissions:
   contents: write
@@ -44,7 +53,8 @@ jobs:
             rid: osx-arm64
             experimental: true
             cross: true
-    runs-on: ${{ matrix.os }}
+    # workflow_dispatch 可临时把 macOS job 换到 macos-15（arm64 原生，可本地冒烟）；push tag 时 inputs 为空，用矩阵里的 macos-15-intel。
+    runs-on: ${{ matrix.rid == 'osx-arm64' && inputs.macos_runner || matrix.os }}
     continue-on-error: ${{ matrix.experimental }}
     steps:
       - uses: actions/checkout@v4
@@ -89,7 +99,7 @@ jobs:
           fi
 
       - name: Smoke test
-        if: ${{ matrix.cross == false }}
+        if: ${{ matrix.cross == false || inputs.macos_runner == 'macos-15' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -102,7 +112,7 @@ jobs:
 
       # 交叉编译产物（x64 宿主机编出的 arm64 Mach-O）无法在本机执行，改为校验架构。
       - name: Verify cross-compiled binary
-        if: ${{ matrix.cross == true }}
+        if: ${{ matrix.cross == true && inputs.macos_runner != 'macos-15' }}
         shell: bash
         run: |
           set -euo pipefail
